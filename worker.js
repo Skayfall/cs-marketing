@@ -881,8 +881,8 @@ async function syncMetrika(env) {
         selected.forEach((g,i)=>{
           const raw=row.metrics?.[i],value=raw===null||raw===undefined?NaN:Number(raw);
           if(!Number.isFinite(value))return;
-          if(g.category==='form'){extra.formSubmits=value;formDates.push(date);}
-          if(g.category==='email'){extra.emailClicks=value;emailDates.push(date);}
+          if(primaryGoals.form&&String(g.id)===String(primaryGoals.form.id)){extra.formSubmits=value;formDates.push(date);}
+          if(primaryGoals.email&&String(g.id)===String(primaryGoals.email.id)){extra.emailClicks=value;emailDates.push(date);}
         });
         dailyGoalMap.set(date,extra);
       }
