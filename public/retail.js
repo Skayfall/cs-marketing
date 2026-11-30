@@ -175,8 +175,6 @@
   async function importFile(){
     if(importing||!selectedFile||!sha)return;
     const {valid,problem,start,end}=preview();if(problem)return;
-    const clashes=(dashboard.imports||[]).filter(x=>x.status==='complete'&&x.periodFrom<=end&&x.periodTo>=start);
-    if(clashes.length){setUpload('Нельзя импортировать пересекающийся период. Сначала удалите или замените '+clashes[0].filename+'.','bad');return;}
     if(!confirm(`Импортировать ${integer(valid.length)} строк за ${readable(start)}–${readable(end)}? Сумма: ${money(valid.reduce((a,x)=>a+x.revenue,0))}.`))return;
     importing=true;$('retailImportBtn').disabled=true;let id='';
     try{
@@ -196,15 +194,19 @@
   }
   function render(){
     const s=dashboard.summary||{},selected=dashboard.imports?.filter(x=>dashboard.selectedIds?.includes(x.id))||[];
-    const comp=dashboard.comparison||{},amount=num(s.revenue),ratio=comp.changePct;
+    const comp=dashboard.comparison||{},snap=dashboard.snapshotComparison||{},amount=num(s.revenue),ratio=comp.changePct;
     const cmpNote=comp.previous?`К ${readable(comp.previous.periodFrom)}–${readable(comp.previous.periodTo)}.`:
       comp.expected?`Для сравнения нужен отчёт ${readable(comp.expected.from)}–${readable(comp.expected.to)}.`:
       'Сравниваются только одинаковые по охвату периоды.';
+    const snapNote=snap.previous?`Разница между ${readable(snap.previous.periodTo)} и ${readable(snap.current.periodTo)} (корректировки включены).`:
+      'Загрузите следующую накопительную выгрузку с той же датой начала.';
+    const signedMoney=v=>`${v>0?'+':''}${money(v)}`;
     const cards=[
-      ['Выручка без НДС',money(amount),'Нетто за загруженные периоды'],
+      ['Выручка без НДС',money(amount),'Актуальные снимки за выбранный период, без повторного суммирования'],
+      ['Прирост с предыдущего отчёта',snap.revenueDelta===null||snap.revenueDelta===undefined?'—':signedMoney(snap.revenueDelta),snapNote],
       ['Динамика к прошлому месяцу',ratio===null||ratio===undefined?'—':`${ratio>0?'+':''}${integer(ratio)}%`,cmpNote],
       ['Продажи, шт.',integer(s.quantity||0),'Количество с учётом отрицательных корректировок'],
-      ['Товарных строк',integer(s.positions||0),'SKU-строки из выбранных отчётов'],
+      ['Товарных строк',integer(s.positions||0),'SKU-строки из актуальных отчётов'],
       ['Отрицательные корректировки',money(s.negative||0),'Отрицательная выручка; тип операции в файле не указан'],
       ['Маржинальность (расчётная)',s.marginPct===null||s.marginPct===undefined?'—':integer(s.marginPct)+'%', 'Взвешена по положительной выручке с заполненным процентом']
     ];
@@ -221,10 +223,11 @@
     parts.push('Выручка указана без НДС. Отрицательные корректировки выделены отдельно; их нельзя однозначно считать возвратами. Маржинальность взвешена по положительной выручке, поэтому не является рассчитанной чистой прибылью.');
     if(s.marginCoverage>0)parts.push(`Доля положительной выручки с корректно интерпретируемой маржинальностью: ${integer(100*num(s.marginCoverage)/(num(s.gross)||1))}%.`);
     if(s.marginOutliers)parts.push(`<strong class="retail-attention">Аномальная маржинальность: ${integer(s.marginOutliers)} строк. Сохраняем их продажи, но исключаем экстремальные проценты за пределами −200…100% из расчёта средневзвешенного показателя.</strong>`);
+    if((dashboard.superseded||[]).length)parts.push(`<strong>${dashboard.superseded.length} более ранних накопительных отчётов сохранены в истории, но исключены из общей выручки во избежание повторного подсчёта.</strong>`);
     if((dashboard.partial||[]).length)parts.push(`<strong class="retail-attention">${dashboard.partial.length} отчётов пересекают выбранные даты, но не входят в них целиком. Их суммы исключены, чтобы не делить продажи по дням наугад.</strong>`);
     $('retailDataQuality').innerHTML=parts.map(x=>`<p>${x}</p>`).join('');
     const history=dashboard.history||[];
-    $('retailHistoryInfo').textContent=history.length?`Последние ${history.length} завершённых периодов. Даты на графике обозначают интервал отчёта, а не даты покупок.`:'Добавь первую выгрузку, чтобы построить динамику.';
+    $('retailHistoryInfo').textContent=history.length?`Последние ${history.length} сохранённых снимков. Высота столбца отражает выручку всего отчётного периода, не отдельного дня.`:'Добавь первую выгрузку, чтобы построить динамику.';
     const list=dashboard.imports||[];
     $('retailImportsTable').innerHTML=list.length?list.map(x=>`<tr><td>${esc(x.filename)}<div class="muted">${esc(x.sheet||'')}</div></td><td>${esc(readable(x.periodFrom))}–${esc(readable(x.periodTo))}</td><td>${integer(x.rowCount)} ${x.status==='pending'?'(не завершён)':''}</td><td>${money(x.revenue)}</td><td>${esc(x.createdAt||'')}</td><td><button type="button" class="retail-delete" data-retail-delete="${esc(x.id)}">Удалить</button></td></tr>`).join(''):'<tr><td colspan="6" class="empty-cell">Отчёты ещё не загружены.</td></tr>';
     $('retailImportsTable').querySelectorAll('[data-retail-delete]').forEach(b=>b.addEventListener('click',()=>deleteFile(b.dataset.retailDelete)));
