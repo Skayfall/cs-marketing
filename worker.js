@@ -69,6 +69,7 @@ async function handleApi(request, env, ctx, url) {
   if (request.method === 'GET' && url.pathname === '/api/status') return status(env);
   if (request.method === 'GET' && url.pathname === '/api/webmaster/search-diagnostics') return webmasterSearchDiagnostics(env);
   if (request.method === 'GET' && url.pathname === '/api/metrika/counters') return listMetrikaCounters(env);
+  if (request.method === 'GET' && url.pathname === '/api/metrika/conversions-diagnostics') return metrikaConversionsDiagnostics(env,url);
   if (request.method === 'GET' && url.pathname === '/api/retail/reports') return retailPeriodAnalytics(url, env);
   if (request.method === 'POST' && url.pathname === '/api/retail/reports/import/start') return retailPeriodStart(request, env);
   if (request.method === 'POST' && url.pathname === '/api/retail/reports/import/chunk') return retailPeriodChunk(request, env);
@@ -787,6 +788,42 @@ async function syncSource(source, env) {
 
 
 /* -------------------- YANDEX METRIKA -------------------- */
+
+// Read-only audit for an exact local Metriка date: distinguishes goal reaches from target visits.
+// Returns only IDs and descriptive names, never the OAuth token.
+async function metrikaConversionsDiagnostics(env,url){
+  if(!env.YANDEX_TOKEN)return json({error:'Не настроен YANDEX_TOKEN'},400);
+  const date=String(url.searchParams.get('date')||dateOnly(new Date()));
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date))return json({error:'Укажите date=YYYY-MM-DD'},400);
+  const headers={Authorization:'OAuth '+env.YANDEX_TOKEN};
+  const counterId=await resolveMetrikaCounterId(env,headers);
+  const settings=await getAppSettings(env);
+  const info=await apiGet('https://api-metrika.yandex.net/management/v1/counter/'+encodeURIComponent(counterId)+'/goals',headers);
+  const goals=(info.goals||[]).filter(g=>g?.status!=='DELETED');
+  const results=[];
+  for(const group of chunks(goals,6)){
+    // 12 metrics per request, below the Statistics API's 20-metric ceiling.
+    const metrics=group.flatMap(g=>['ym:s:goal'+g.id+'visits','ym:s:goal'+g.id+'reaches']);
+    try{
+      const data=await apiGet(withParams('https://api-metrika.yandex.net/stat/v1/data',{
+        ids:counterId,date1:date,date2:date,metrics:metrics.join(','),accuracy:'full'
+      }),headers);
+      for(let i=0;i<group.length;i++){
+        const g=group[i],visits=data.totals?.[2*i],reaches=data.totals?.[2*i+1];
+        results.push({id:String(g.id),name:String(g.name||''),category:classifyGoal(g),
+          targetVisits:visits==null?null:num(visits),reaches:reaches==null?null:num(reaches),
+          selectedForm:String(g.id)===String(settings.primary_form_goal_id||''),
+          selectedEmail:String(g.id)===String(settings.primary_email_goal_id||''),
+          dataLagSeconds:Number.isFinite(Number(data.data_lag))?Number(data.data_lag):null});
+      }
+    }catch(e){
+      for(const g of group)results.push({id:String(g.id),name:String(g.name||''),error:String(e?.message||e).slice(0,200)});
+    }
+  }
+  return json({date,counterId:String(counterId),checkedAt:new Date().toISOString(),
+    definitions:{targetVisits:'Целевые визиты (ym:s:goal<ID>visits)',reaches:'Достижения цели (ym:s:goal<ID>reaches)'},
+    goals:results});
+}
 
 async function syncMetrika(env) {
   if (!env.YANDEX_TOKEN) throw new Error('Добавьте YANDEX_TOKEN в Cloudflare Runtime Secrets.');
