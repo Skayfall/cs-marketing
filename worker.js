@@ -29,7 +29,29 @@ export default {
     }
   },
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(syncConfigured(env));
+    // One source per cron invocation: Free Workers count all outbound API calls.
+    // 2-hour rotation covers connected sources about once per day without a shared budget.
+    const sources = [
+      ['metrika', Boolean(env.YANDEX_TOKEN && (env.METRIKA_COUNTER_ID || env.SITE_URL))],
+      ['webmaster', Boolean(env.YANDEX_TOKEN && (env.WEBMASTER_HOST_ID || env.SITE_URL))],
+      ['searchconsole', hasGoogleSearchConsoleCredentials(env)],
+      ['ybusiness', Boolean(env.YANDEX_TOKEN)],
+      ['direct', Boolean(env.YANDEX_TOKEN)],
+      ['vkads', Boolean(env.VK_ADS_TOKEN || (env.VK_ADS_CLIENT_ID && env.VK_ADS_CLIENT_SECRET))],
+      ['vksocial', true], ['telegram', true], ['maxsocial', true], ['dzen', true],
+      ['unisender', Boolean(env.UNISENDER_API_KEY)]
+    ].filter(x => x[1]).map(x => x[0]);
+    if (!sources.length) return;
+    const slot = Math.floor((Number(event.scheduledTime) || Date.now()) / 7200000);
+    const source = sources[slot % sources.length];
+    ctx.waitUntil((async () => {
+      try { await syncSource(source, env); }
+      catch (err) {
+        const message = String(err?.message || err || 'Ошибка расписания').slice(0,700);
+        await logSync(env, source, 'error', message).catch(() => {});
+        console.error('Scheduled sync', source, message);
+      }
+    })());
   }
 };
 
@@ -65,7 +87,7 @@ async function handleApi(request, env, ctx, url) {
   if (request.method === 'POST' && url.pathname === '/api/settings') return appSettingsSave(request, env);
   if (request.method === 'POST' && url.pathname === '/api/workspace/upsert') return workspaceUpsert(request, env);
   if (request.method === 'DELETE' && url.pathname.startsWith('/api/workspace/item/')) return workspaceDelete(url, env);
-  if (request.method === 'POST' && url.pathname === '/api/sync/all') return json(await syncConfigured(env), 200);
+  if (request.method === 'POST' && url.pathname === '/api/sync/all') return json({ error:'Массовый серверный запуск отключён, чтобы не превышать лимиты Cloudflare. Используйте обновление источников через интерфейс.' }, 409);
   if (request.method === 'POST' && url.pathname === '/api/import') return importRows(request, env);
   const m = url.pathname.match(/^\/api\/sync\/(metrika|webmaster|searchconsole|ybusiness|direct|vkads|vksocial|telegram|maxsocial|dzen|unisender)$/);
   if (request.method === 'POST' && m) {
@@ -1952,51 +1974,87 @@ function decodeHtml(s){return String(s||'').replace(/&nbsp;/gi,' ').replace(/&am
 
 async function syncUnisender(env) {
   if (!env.UNISENDER_API_KEY) throw new Error('Добавьте UNISENDER_API_KEY в Cloudflare Runtime Secrets.');
+  // A bounded batch keeps each invocation safely below the Free Worker external-fetch limit.
+  // Import pages rotate across calls and old campaigns remain in D1.
   const end = new Date(), start = new Date(); start.setDate(start.getDate() - 364);
-  const from = `${dateOnly(start)} 00:00:00`, to = `${dateOnly(end)} 23:59:59`;
-  const listUrl = withParams('https://api.unisender.com/ru/api/getCampaigns', { format:'json', api_key:env.UNISENDER_API_KEY, from, to, limit:200, offset:0 });
-  const list = await apiGet(listUrl, {});
-  if (list.error) throw new Error(`UniSender: ${list.error}`);
-  const campaigns = Array.isArray(list.result) ? list.result : [];
-
-  await env.DB.prepare('DELETE FROM email_campaigns').run();
-  await env.DB.prepare('DELETE FROM email_links').run();
-  let completed = 0;
-  for (const group of chunks(campaigns.slice(0,200), 8)) {
-    const stats = await Promise.all(group.map(async c => {
-      const url = withParams('https://api.unisender.com/ru/api/getCampaignCommonStats', { format:'json', api_key:env.UNISENDER_API_KEY, campaign_id:c.id });
-      const data = await apiGet(url, {}).catch(() => ({ result: {} }));
-      return { c, s: data.result || {} };
+  const from = dateOnly(start) + ' 00:00:00', to = dateOnly(end) + ' 23:59:59';
+  const listUrl = withParams('https://api.unisender.com/ru/api/getCampaigns', {
+    format:'json', api_key:env.UNISENDER_API_KEY, from, to, limit:200, offset:0
+  });
+  const list = await apiGet(listUrl,{});
+  if (list.error) throw new Error('UniSender: ' + list.error);
+  const campaigns = (Array.isArray(list.result)?list.result:[])
+    .filter(c=>c && c.id!=null)
+    .sort((a,b)=>String(b.start_time||'').localeCompare(String(a.start_time||'')))
+    .slice(0,200);
+  if (!campaigns.length) {
+    const message='UniSender: API вернул 0 рассылок за последний год; сохранённая история не удалена.';
+    await logSync(env,'unisender','partial',message);
+    return {message,partial:true};
+  }
+  const cached = await readIntegrationCache(env,'unisender_sync_cursor').catch(()=>null);
+  const cursor = (Math.max(0,Math.floor(num(cached?.cursor))) % campaigns.length);
+  const batchSize = 8;
+  const page = campaigns.slice(cursor,cursor+batchSize);
+  const campaignStatements=[],linkStatements=[];
+  let completed=0,failed=0,linksFetched=0;
+  for (const group of chunks(page,3)) {
+    const values=await Promise.all(group.map(async c=>{
+      try {
+        const url=withParams('https://api.unisender.com/ru/api/getCampaignCommonStats',{
+          format:'json',api_key:env.UNISENDER_API_KEY,campaign_id:c.id
+        });
+        const data=await apiGet(url,{});
+        if (data.error || !data.result) throw new Error(String(data.error||'Нет статистики'));
+        return {c,stats:data.result};
+      }catch(e){failed++;return {c,stats:null};}
     }));
-    for (const { c, s } of stats) {
-      const sent = num(s.sent), delivered = num(s.delivered), opened = num(s.read_unique), openedAll = num(s.read_all), clicked = num(s.clicked_unique), clickedAll = num(s.clicked_all), unsub = num(s.unsubscribed), spam = num(s.spam);
-      const errors = Math.max(0, sent - delivered);
-      await env.DB.prepare(`INSERT INTO email_campaigns(id,name,date,status,sent,delivered,opened,opened_all,clicked,clicked_all,unsub,spam,errors,report_url,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`)
-        .bind(String(c.id),String(c.subject || `Рассылка ${c.id}`),String(c.start_time || '').slice(0,10),String(c.status || ''),sent,delivered,opened,openedAll,clicked,clickedAll,unsub,spam,errors,String(c.stats_url || '')).run();
+    for (const {c,stats} of values) {
+      if (!stats) continue; // Failed API calls must never overwrite real metrics with zeros.
+      const sent=num(stats.sent),delivered=num(stats.delivered);
+      const opened=num(stats.read_unique),openedAll=num(stats.read_all);
+      const clicked=num(stats.clicked_unique),clickedAll=num(stats.clicked_all);
+      const unsub=num(stats.unsubscribed),spam=num(stats.spam);
+      const errors=Math.max(0,sent-delivered);
+      campaignStatements.push(env.DB.prepare(
+        "INSERT INTO email_campaigns(id,name,date,status,sent,delivered,opened,opened_all,clicked,clicked_all,unsub,spam,errors,report_url,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET name=excluded.name,date=excluded.date,status=excluded.status,sent=excluded.sent,delivered=excluded.delivered,opened=excluded.opened,opened_all=excluded.opened_all,clicked=excluded.clicked,clicked_all=excluded.clicked_all,unsub=excluded.unsub,spam=excluded.spam,errors=excluded.errors,report_url=excluded.report_url,updated_at=CURRENT_TIMESTAMP"
+      ).bind(String(c.id),String(c.subject||('Рассылка '+c.id)),String(c.start_time||'').slice(0,10),String(c.status||''),sent,delivered,opened,openedAll,clicked,clickedAll,unsub,spam,errors,String(c.stats_url||'')));
       completed++;
     }
   }
-  // Для последних рассылок сохраняем агрегированные клики по ссылкам. Ошибка этого дополнительного отчёта не ломает основную синхронизацию.
-  for (const c of campaigns.slice(0, 30)) {
-    const linkData = await apiGet(withParams('https://api.unisender.com/ru/api/getVisitedLinks', { format:'json', api_key:env.UNISENDER_API_KEY, campaign_id:c.id, group:1 }), {}).catch(() => null);
-    const result = linkData?.result;
-    if (!result || !Array.isArray(result.fields) || !Array.isArray(result.data)) continue;
-    const urlIndex = result.fields.indexOf('url');
-    const countIndex = result.fields.indexOf('count');
-    if (urlIndex < 0) continue;
-    for (const row of result.data) {
-      const url = String(row?.[urlIndex] || '').trim(); if (!url) continue;
-      const clicks = countIndex >= 0 ? num(row?.[countIndex]) : 1;
-      await env.DB.prepare(`INSERT INTO email_links(campaign_id,url,clicks,updated_at) VALUES(?,?,?,CURRENT_TIMESTAMP)
-        ON CONFLICT(campaign_id,url) DO UPDATE SET clicks=email_links.clicks+excluded.clicks,updated_at=CURRENT_TIMESTAMP`)
-        .bind(String(c.id),url,clicks).run();
-    }
+  for(const group of chunks(campaignStatements,20))await env.DB.batch(group);
+  // Limit link lookups to this small page. Values are snapshots, not cumulative increments.
+  for(const c of page){
+    try{
+      const payload=await apiGet(withParams('https://api.unisender.com/ru/api/getVisitedLinks',{
+        format:'json',api_key:env.UNISENDER_API_KEY,campaign_id:c.id,group:1
+      }),{});
+      const result=payload?.result;
+      if(!result||!Array.isArray(result.fields)||!Array.isArray(result.data))continue;
+      linksFetched++;
+      const urlIndex=result.fields.indexOf('url'),countIndex=result.fields.indexOf('count');
+      if(urlIndex<0)continue;
+      for(const row of result.data){
+        const url=String(row?.[urlIndex]||'').trim();if(!url)continue;
+        const clicks=countIndex>=0?num(row?.[countIndex]):1;
+        linkStatements.push(env.DB.prepare(
+          "INSERT INTO email_links(campaign_id,url,clicks,updated_at) VALUES(?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(campaign_id,url) DO UPDATE SET clicks=excluded.clicks,updated_at=CURRENT_TIMESTAMP"
+        ).bind(String(c.id),url,clicks));
+      }
+    }catch(e){/* Link statistics are optional; retain the last successful snapshot. */}
   }
-
-  await logSync(env,'unisender','ok',`UniSender: ${completed} рассылок`);
-  return { message: `UniSender обновлён: ${completed} рассылок за последние 90 дней.` };
+  for(const group of chunks(linkStatements,20))await env.DB.batch(group);
+  const next=cursor+page.length>=campaigns.length?0:cursor+page.length;
+  await writeIntegrationCache(env,'unisender_sync_cursor',{cursor:next},0);
+  const covered=next===0?'все страницы текущего цикла':'текущая часть архива';
+  const message='UniSender: обработано '+completed+' из '+page.length+' рассылок текущей пачки, '+linksFetched+
+    ' отчётов по ссылкам; '+covered+' ('+campaigns.length+' рассылок за год).'+
+    (failed?' Ошибок статистики: '+failed+'.':'')+
+    (next?' Следующую часть можно получить повторной синхронизацией.':'');
+  const partial=Boolean(next||failed);
+  await logSync(env,'unisender',partial?'partial':'ok',message);
+  return {message,partial};
 }
-
 
 async function getAppSettings(env) {
   const rows = (await env.DB.prepare('SELECT setting_key,setting_value FROM app_settings').all().catch(()=>({results:[]}))).results || [];
