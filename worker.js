@@ -413,6 +413,7 @@ async function dashboard(env) {
     q(`SELECT setting_key AS settingKey,setting_value AS settingValue FROM app_settings`)
   ]);
   const settings = Object.fromEntries((settingsRows || []).map(x => [x.settingKey, x.settingValue]));
+  const goalCoverage=await readIntegrationCache(env,'metrika_goal_coverage').catch(()=>null);
   const goalMapping = {
     email: goals.filter(x => x.category === 'email').map(x => ({id:String(x.goalId),name:x.name,selected:String(x.goalId)===String(settings.primary_email_goal_id||'')})),
     forms: goals.filter(x => x.category === 'form').map(x => ({id:String(x.goalId),name:x.name,selected:String(x.goalId)===String(settings.primary_form_goal_id||'')})),
@@ -425,7 +426,7 @@ async function dashboard(env) {
     site, sitePeriods, sources, pages, searchEngines, searchPhrases, utm, devices, regions, goals, seo,
     seoSummary: seoSummaryRows[0] || null, seoIndex, seoProblems, gscDaily, gscQueries, gscPages, gscDevices,
     adsMeta, adsDaily, social, socialDaily, email, emailLinks, businessDaily, businessQueries, workspace, syncLog,
-    meta: { metrikaCounterId: env.METRIKA_COUNTER_ID || resolved.metrika?.externalId || null, webmasterHostId: env.WEBMASTER_HOST_ID || resolved.webmaster?.externalId || null, gscProperty: env.GOOGLE_SEARCH_CONSOLE_PROPERTY || resolved.searchconsole?.externalId || null, vkGroupId: env.VK_GROUP_ID || resolved.vksocial?.externalId || null, siteUrl: env.SITE_URL || null, goalMapping, ybusinessCounterId: settings.ybusiness_profile_url ? (settings.ybusiness_counter_id || resolved.ybusiness?.externalId || null) : null, ybusinessProfileUrl: settings.ybusiness_profile_url || 'https://yandex.ru/sprav/173574593150/' }
+    meta: { metrikaCounterId: env.METRIKA_COUNTER_ID || resolved.metrika?.externalId || null, webmasterHostId: env.WEBMASTER_HOST_ID || resolved.webmaster?.externalId || null, gscProperty: env.GOOGLE_SEARCH_CONSOLE_PROPERTY || resolved.searchconsole?.externalId || null, vkGroupId: env.VK_GROUP_ID || resolved.vksocial?.externalId || null, siteUrl: env.SITE_URL || null, goalMapping, goalCoverage, ybusinessCounterId: settings.ybusiness_profile_url ? (settings.ybusiness_counter_id || resolved.ybusiness?.externalId || null) : null, ybusinessProfileUrl: settings.ybusiness_profile_url || 'https://yandex.ru/sprav/173574593150/' }
   });
 }
 
@@ -798,14 +799,15 @@ async function syncMetrika(env) {
   const base = 'https://api-metrika.yandex.net/stat/v1/data';
   const common = { ids: counterId, date1: '364daysAgo', date2: 'today', accuracy: 'full', lang: 'ru' };
 
-  const goalsInfo = await apiGet(`https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(counterId)}/goals`, headers).catch(() => ({ goals: [] }));
+  let goalsInfoError=null;
+  const goalsInfo = await apiGet(`https://api-metrika.yandex.net/management/v1/counter/${encodeURIComponent(counterId)}/goals`, headers).catch(e=>{goalsInfoError=String(e?.message||e);return {goals:[]};});
   const goals = (goalsInfo.goals || []).filter(g => g?.status !== 'DELETED');
   const classified = goals.map(g => ({ ...g, category: classifyGoal(g) }));
   const primaryGoals = await resolvePrimaryGoals(env, classified);
   const selected = [primaryGoals.email, primaryGoals.form].filter(Boolean);
 
   const dailyMetrics = ['ym:s:visits','ym:s:users','ym:s:pageviews','ym:s:bounceRate','ym:s:pageDepth','ym:s:avgVisitDurationSeconds','ym:s:percentNewVisitors','ym:s:anyGoalReaches'];
-  const dailyUrl = withParams(base, { ...common, dimensions: 'ym:s:date', metrics: dailyMetrics.join(',') });
+  const dailyUrl = withParams(base, { ...common, dimensions: 'ym:s:date', metrics: dailyMetrics.join(','),limit:'400' });
   const sourceUrl = withParams(base, { ...common, date1: '29daysAgo', dimensions: 'ym:s:trafficSourceName', metrics: 'ym:s:visits,ym:s:users,ym:s:bounceRate,ym:s:anyGoalReaches', sort: '-ym:s:visits', limit: '100' });
   const pageUrl = withParams(base, { ...common, date1: '29daysAgo', dimensions: 'ym:s:startURL', metrics: 'ym:s:visits,ym:s:users,ym:s:bounceRate,ym:s:pageDepth,ym:s:avgVisitDurationSeconds,ym:s:anyGoalReaches', sort: '-ym:s:visits', limit: '1000' });
   const deviceUrl = withParams(base, { ...common, date1: '29daysAgo', dimensions: 'ym:s:deviceCategory', metrics: 'ym:s:visits,ym:s:users', sort: '-ym:s:visits', limit: '30' });
@@ -827,31 +829,45 @@ async function syncMetrika(env) {
   const utmRes = optionalResult(results[6]);
   const phraseRes = optionalResult(results[7]);
 
-  const dailyGoalMap = new Map();
-  if (selected.length) {
-    const goalMetrics = selected.map(g => `ym:s:goal${g.id}reaches`);
-    const goalDaily = await apiGet(withParams(base, { ...common, dimensions: 'ym:s:date', metrics: goalMetrics.join(',') }), headers).catch(() => null);
-    for (const row of goalDaily?.data || []) {
-      const date = dimensionName(row.dimensions?.[0]);
-      if (!date) continue;
-      let emailClicks = 0, formSubmits = 0;
-      selected.forEach((g, i) => {
-        if (g.category === 'email') emailClicks += num(row.metrics?.[i]);
-        if (g.category === 'form') formSubmits += num(row.metrics?.[i]);
-      });
-      dailyGoalMap.set(date, { emailClicks, formSubmits });
-    }
-  }
-
+  // Preserve confirmed zeros and distinguish them from unavailable goal reporting.
+  const dailyGoalMap=new Map(),formDates=[],emailDates=[];
+  let goalDailyError=null;
+  if(selected.length){
+    const goalMetrics=selected.map(g=>`ym:s:goal${g.id}reaches`);
+    const report=await apiGet(withParams(base,{...common,dimensions:'ym:s:date',metrics:goalMetrics.join(','),limit:'400'}),headers)
+      .catch(e=>{goalDailyError=String(e?.message||e);return null;});
+    if(report&&Array.isArray(report.data)&&report.data.length){
+      for(const row of report.data){
+        const date=String(dimensionName(row.dimensions?.[0])||'').slice(0,10);
+        if(!/^\d{4}-\d{2}-\d{2}$/.test(date))continue;
+        const extra={formSubmits:null,emailClicks:null};
+        selected.forEach((g,i)=>{
+          const raw=row.metrics?.[i],value=raw===null||raw===undefined?NaN:Number(raw);
+          if(!Number.isFinite(value))return;
+          if(g.category==='form'){extra.formSubmits=value;formDates.push(date);}
+          if(g.category==='email'){extra.emailClicks=value;emailDates.push(date);}
+        });
+        dailyGoalMap.set(date,extra);
+      }
+      await writeIntegrationCache(env,'metrika_goal_coverage',{
+        counterId:String(counterId),
+        formGoalId:primaryGoals.form?String(primaryGoals.form.id):null,
+        emailGoalId:primaryGoals.email?String(primaryGoals.email.id):null,
+        fetchedAt:new Date().toISOString(),
+        dataLagSeconds:Number.isFinite(Number(report.data_lag))?Number(report.data_lag):null,
+        formDates:[...new Set(formDates)],emailDates:[...new Set(emailDates)]
+      },0);
+    }else if(!goalDailyError)goalDailyError='API не вернул статистику выбранных целей';
+  }else goalDailyError=goalsInfoError||'Нет выбранных целей';
   const batchdaily=[];
   for (const row of dailyRes.data || []) {
     const date = dimensionName(row.dimensions?.[0]);
     const m = row.metrics || [];
     if (!date) continue;
-    const extra = dailyGoalMap.get(date) || { emailClicks: 0, formSubmits: 0 };
+    const extra = dailyGoalMap.get(String(date).slice(0,10)) || { emailClicks: null, formSubmits: null };
     batchdaily.push(env.DB.prepare(`INSERT INTO daily_site_metrics(date,visits,users,pageviews,bounce_rate,depth,duration,conversions,new_visitors,email_clicks,form_submits,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
-      ON CONFLICT(date) DO UPDATE SET visits=excluded.visits,users=excluded.users,pageviews=excluded.pageviews,bounce_rate=excluded.bounce_rate,depth=excluded.depth,duration=excluded.duration,conversions=excluded.conversions,new_visitors=excluded.new_visitors,email_clicks=excluded.email_clicks,form_submits=excluded.form_submits,updated_at=CURRENT_TIMESTAMP`)
+      ON CONFLICT(date) DO UPDATE SET visits=excluded.visits,users=excluded.users,pageviews=excluded.pageviews,bounce_rate=excluded.bounce_rate,depth=excluded.depth,duration=excluded.duration,conversions=excluded.conversions,new_visitors=excluded.new_visitors,email_clicks=COALESCE(excluded.email_clicks,daily_site_metrics.email_clicks),form_submits=COALESCE(excluded.form_submits,daily_site_metrics.form_submits),updated_at=CURRENT_TIMESTAMP`)
       .bind(date,num(m[0]),num(m[1]),num(m[2]),num(m[3]),num(m[4]),num(m[5]),num(m[7]),num(m[6]),extra.emailClicks,extra.formSubmits));
   }
 
@@ -928,9 +944,14 @@ async function syncMetrika(env) {
       .bind(periodDays,num(t[0]),num(t[1]),num(t[2]),num(t[3]),num(t[4]),num(t[5]),num(t[6]),num(t[7]),emailClicks,formSubmits).run();
   }
 
-  const goalNote = `основная форма: ${primaryGoals.form?.name || 'не выбрана'}; email: ${primaryGoals.email?.name || 'не выбран'}`;
-  await logSync(env, 'metrika', 'ok', `Метрика: ${dailyRes.data?.length || 0} дней, ${goals.length} целей, UTM ${utmRes.data?.length || 0}, поисковых фраз ${phraseRes.data?.length || 0}; ${goalNote}`);
-  return { message: `Метрика обновлена: ${dailyRes.data?.length || 0} дней. ${goalNote}. Отправки формы и клики email считаются только по одной выбранной основной цели, без суммирования похожих целей.` };
+  const trafficDates=[...new Set((dailyRes.data||[]).map(r=>String(dimensionName(r.dimensions?.[0])||'').slice(0,10)).filter(Boolean))];
+  const knownFormDates=new Set(formDates);
+  const knownFormDays=trafficDates.filter(date=>knownFormDates.has(date)).length;
+  const partial=Boolean(goalsInfoError||goalDailyError||!primaryGoals.form||knownFormDays<trafficDates.length);
+  const note=`Метрика: ${trafficDates.length} дней трафика, ${goals.length} целей, достоверная статистика формы за ${knownFormDays}/${trafficDates.length} дней. Основная цель: ${primaryGoals.form?.name||'не выбрана'} (ID ${primaryGoals.form?.id||'—'}).`+
+     (goalDailyError?` Ошибка загрузки целей: ${goalDailyError.slice(0,160)}`:'');
+  await logSync(env,'metrika',partial?'partial':'ok',note);
+  return {message:note,partial};
 }
 
 function classifyGoal(goal) {
