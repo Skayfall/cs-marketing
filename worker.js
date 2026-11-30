@@ -2618,8 +2618,6 @@ async function retailPeriodStart(request,env) {
     return json({error:'Неверные параметры отчёта. Допустимо 1–40000 строк.'},400);
   const old=await env.DB.prepare('SELECT filename,status FROM retail_period_imports WHERE file_hash=?').bind(hash).first();
   if(old)return json({error:`Файл уже загружен: ${old.filename} (${old.status}). При необходимости сначала удалите его.`},409);
-  const conflict=await env.DB.prepare("SELECT filename FROM retail_period_imports WHERE status='complete' AND NOT(period_to < ? OR period_from > ?) LIMIT 1").bind(from,to).first();
-  if(conflict)return json({error:`Периоды пересекаются с «${conflict.filename}». Удалите или замените предыдущий отчёт: суммировать пересекающиеся сводные файлы нельзя.`},409);
   const reportDate=b.reportDate?retailIsoDate(b.reportDate):null;
   const id=crypto.randomUUID();
   await env.DB.prepare('INSERT INTO retail_period_imports(id,file_hash,filename,sheet,period_from,period_to,report_date,declared_rows) VALUES(?,?,?,?,?,?,?,?)')
@@ -2653,9 +2651,6 @@ async function retailPeriodFinish(request,env) {
   if(!imp||imp.status!=='pending')return json({error:'Незавершённый импорт не найден.'},404);
   const actual=await env.DB.prepare('SELECT COUNT(*) AS n FROM retail_period_items WHERE import_id=?').bind(id).first();
   if(Number(actual.n)!==Number(imp.declared_rows))return json({error:`Получено ${actual.n} из ${imp.declared_rows} строк. Импорт не завершён.`},409);
-  const conflict=await env.DB.prepare("SELECT filename FROM retail_period_imports WHERE id<>? AND status='complete' AND NOT(period_to < ? OR period_from > ?) LIMIT 1")
-    .bind(id,imp.period_from,imp.period_to).first();
-  if(conflict)return json({error:`Обнаружено пересечение с «${conflict.filename}». Удалите один из файлов.`,conflict:true},409);
   await env.DB.prepare("UPDATE retail_period_imports SET row_count=?,status='complete',completed_at=CURRENT_TIMESTAMP WHERE id=?")
     .bind(actual.n,id).run();
   return json({ok:true,imported:Number(actual.n),from:imp.period_from,to:imp.period_to});
@@ -2696,8 +2691,21 @@ async function retailPeriodAnalytics(url,env) {
     FROM retail_period_imports i LEFT JOIN retail_period_items s ON i.id=s.import_id
     GROUP BY i.id ORDER BY i.period_from DESC,i.created_at DESC LIMIT 100`);
   const complete=imports.filter(x=>x.status==='complete');
-  const selected=complete.filter(x=>x.periodFrom>=from&&x.periodTo<=to);
-  const partial=complete.filter(x=>x.periodFrom<=to&&x.periodTo>=from&&!(x.periodFrom>=from&&x.periodTo<=to));
+  // A later cumulative export replaces an earlier snapshot for calculations.
+  // Distinct non-overlapping report periods may still be added together.
+  const sorted=complete.slice().sort((a,b)=>
+    b.periodTo.localeCompare(a.periodTo)||b.createdAt.localeCompare(a.createdAt)||b.id.localeCompare(a.id));
+  const selected=[],superseded=[],partial=[];
+  for(const imp of sorted){
+    if(imp.periodFrom<from||imp.periodTo>to){
+      if(imp.periodFrom<=to&&imp.periodTo>=from)partial.push(imp);
+      continue;
+    }
+    const overlapped=selected.find(x=>x.periodFrom<=imp.periodTo&&x.periodTo>=imp.periodFrom);
+    if(overlapped)superseded.push(imp);
+    else selected.push(imp);
+  }
+  selected.sort((a,b)=>a.periodFrom.localeCompare(b.periodFrom));
   const sum=key=>selected.reduce((acc,x)=>acc+Number(x[key]||0),0);
   const summary={revenue:sum('revenue'),gross:sum('gross'),negative:sum('negative'),quantity:sum('quantity'),
     positions:sum('rowCount'),marginPct:sum('marginDenominator')?sum('marginNumerator')/sum('marginDenominator'):null,
@@ -2716,8 +2724,21 @@ async function retailPeriodAnalytics(url,env) {
   const previous=expected?complete.find(x=>x.periodFrom===expected.from&&x.periodTo===expected.to):null;
   const comparison={current:mostRecent||null,previous:previous||null,expected:expected||null,
     changePct:previous&&Number(previous.revenue)!==0?(Number(mostRecent.revenue)/Number(previous.revenue)-1)*100:null};
-  return json({from,to,imports,selectedIds:ids,partial,summary,products,comparison,
-    history:complete.slice().sort((a,b)=>a.periodFrom.localeCompare(b.periodFrom)).slice(-16)});
+  // Compare successive snapshots only when their start dates match.
+  // This isolates newly accumulated revenue without counting the same sales twice.
+  const snapshotPrevious=mostRecent?sorted.find(x=>x.id!==mostRecent.id&&
+    x.periodFrom===mostRecent.periodFrom&&
+    (x.periodTo<mostRecent.periodTo||(x.periodTo===mostRecent.periodTo&&
+      (x.createdAt<mostRecent.createdAt||(x.createdAt===mostRecent.createdAt&&x.id<mostRecent.id))))):null;
+  const snapshotComparison={
+    current:mostRecent||null,previous:snapshotPrevious||null,
+    revenueDelta:snapshotPrevious?Number(mostRecent.revenue)-Number(snapshotPrevious.revenue):null,
+    quantityDelta:snapshotPrevious?Number(mostRecent.quantity)-Number(snapshotPrevious.quantity):null,
+    changePct:snapshotPrevious&&Number(snapshotPrevious.revenue)!==0?
+      (Number(mostRecent.revenue)/Number(snapshotPrevious.revenue)-1)*100:null
+  };
+  return json({from,to,imports,selectedIds:ids,partial,superseded,summary,products,comparison,snapshotComparison,
+    history:complete.slice().sort((a,b)=>a.periodTo.localeCompare(b.periodTo)||a.createdAt.localeCompare(b.createdAt)).slice(-30)});
 }
 
 /* -------------------- INTEGRATION RESOLUTION -------------------- */
