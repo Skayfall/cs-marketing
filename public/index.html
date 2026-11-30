@@ -289,7 +289,7 @@
 <article class="panel"><div class="panel-head"><div><div class="eyebrow">Комментарий для руководителя</div><h3>Готовый текст по цифрам</h3></div></div><div class="manager-comment" id="managerComment"></div></article>
 </section>
 <section class="view" id="integrations">
-<article class="panel integration-header"><div><div class="eyebrow">Источники</div><h3>Состояние интеграций</h3><p class="muted">Метрика, Вебмастер, Google Search Console, Директ, VK Реклама, UniSender и публичный мониторинг VK, Telegram, MAX и Дзена. Все рабочие данные и заметки хранятся на сервере.</p></div><div class="retail-sync-toolbar"><span id="syncProgress" class="muted">Источники обновляются автоматически при открытии, если данные устарели.</span><button class="primary-btn" id="syncAllBtn">Синхронизировать всё</button></div></article>
+<article class="panel integration-header"><div><div class="eyebrow">Источники</div><h3>Состояние интеграций</h3><p class="muted">Метрика, Вебмастер, Google Search Console, Директ, VK Реклама, UniSender и публичный мониторинг VK, Telegram, MAX и Дзена. Все рабочие данные и заметки хранятся на сервере.</p></div><div class="retail-sync-toolbar"><span id="syncProgress" class="muted">Источники обновляются по расписанию Cloudflare; вручную можно запустить выбранный сервис.</span><button class="primary-btn" id="syncAllBtn">Синхронизировать всё</button></div></article>
 <div class="integration-grid" id="integrationGrid"></div>
 <article class="panel"><div class="panel-head"><div><div class="eyebrow">Параметры Cloudflare</div><h3>Проверка конфигурации</h3></div></div><div class="runtime-summary" id="runtimeSummary"></div><div class="table-scroll"><table><thead><tr><th>Параметр</th><th>Тип</th><th>Статус</th><th>Используется для</th></tr></thead><tbody id="credentialChecklist"></tbody></table></div></article>
 <article class="panel"><div class="panel-head"><div><div class="eyebrow">Журнал</div><h3>Последние синхронизации</h3></div></div><div class="table-scroll compact-table"><table><thead><tr><th>Источник</th><th>Когда</th><th>Статус</th><th>Комментарий</th></tr></thead><tbody id="syncLogTable"></tbody></table></div></article>
@@ -305,6 +305,6 @@
 <script src="https://cdn.jsdelivr.net/npm/html2pdf.js@0.10.2/dist/html2pdf.bundle.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <script src="/retail.js?v=2.10.1"></script>
-<script src="/app.js?v=2.10.1-seo-analytics-2"></script>
+<script src="/app.js?v=2.10.1-sync-stability"></script>
 </body>
 </html>
