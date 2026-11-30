@@ -896,6 +896,38 @@ async function syncMetrika(env) {
       },0);
     }else if(!goalDailyError)goalDailyError='API не вернул статистику выбранных целей';
   }else goalDailyError=goalsInfoError||'Нет выбранных целей';
+  // Re-fetch the most recent 14 calendar days separately. A year-long grouped
+  // report may omit recent dates when the API limits or sorts returned rows.
+  // Never treat a missing metric/day as zero.
+  let recentGoalError=null,recentGoalDays=0;
+  if(selected.length){
+    const recentMetrics=selected.map(g=>`ym:s:goal${g.id}reaches`);
+    try{
+      const latest=await apiGet(withParams(base,{
+        ids:counterId,date1:'13daysAgo',date2:'today',accuracy:'full',lang:'ru',
+        dimensions:'ym:s:date',metrics:recentMetrics.join(','),sort:'ym:s:date',limit:'100'
+      }),headers);
+      if(!Array.isArray(latest.data)) throw new Error('В коротком отчёте отсутствует массив data');
+      for(const row of latest.data){
+        const date=String(dimensionName(row.dimensions?.[0])||'').slice(0,10);
+        if(!/^\d{4}-\d{2}-\d{2}$/.test(date))continue;
+        const previous=dailyGoalMap.get(date)||{formSubmits:null,emailClicks:null};
+        let updated=false;
+        selected.forEach((g,i)=>{
+          const raw=row.metrics?.[i],value=raw===null||raw===undefined?NaN:Number(raw);
+          if(!Number.isFinite(value))return;
+          if(primaryGoals.form&&String(g.id)===String(primaryGoals.form.id)){
+            previous.formSubmits=value;formDates.push(date);updated=true;
+          }
+          if(primaryGoals.email&&String(g.id)===String(primaryGoals.email.id)){
+            previous.emailClicks=value;emailDates.push(date);updated=true;
+          }
+        });
+        if(updated){dailyGoalMap.set(date,previous);recentGoalDays++;}
+      }
+      if(!latest.data.length)recentGoalError='За последние 14 дней API не вернул ни одной строки целей';
+    }catch(error){recentGoalError=String(error?.message||error).slice(0,220);}
+  }
   const batchdaily=[];
   for (const row of dailyRes.data || []) {
     const date = dimensionName(row.dimensions?.[0]);
@@ -909,6 +941,19 @@ async function syncMetrika(env) {
   }
 
   await flushD1(batchdaily);
+  // Update recent days even if they were absent from the year-long traffic result.
+  // This changes only goal columns of existing daily rows.
+  const goalUpdates=[];
+  const now=new Date(),earliest=new Date(now);earliest.setUTCDate(earliest.getUTCDate()-13);
+  const earliestDate=dateOnly(earliest);
+  for(const [date,metrics] of dailyGoalMap.entries()){
+    if(date<earliestDate||date>dateOnly(now))continue;
+    if(metrics.formSubmits==null&&metrics.emailClicks==null)continue;
+    goalUpdates.push(env.DB.prepare(
+      'UPDATE daily_site_metrics SET form_submits=COALESCE(?,form_submits),email_clicks=COALESCE(?,email_clicks) WHERE date=?'
+    ).bind(metrics.formSubmits,metrics.emailClicks,date));
+  }
+  await flushD1(goalUpdates);
   const periodKey = dateOnly(new Date());
   if ((sourceRes.data || []).length) await replaceDimensionTable(env, 'traffic_sources', periodKey, sourceRes.data || [], async (row) => {
     const m = row.metrics || []; return [dimensionName(row.dimensions?.[0]) || 'Прочее', num(m[0]), num(m[1]), num(m[2]), num(m[3])];
@@ -984,9 +1029,11 @@ async function syncMetrika(env) {
   const trafficDates=[...new Set((dailyRes.data||[]).map(r=>String(dimensionName(r.dimensions?.[0])||'').slice(0,10)).filter(Boolean))];
   const knownFormDates=new Set(formDates);
   const knownFormDays=trafficDates.filter(date=>knownFormDates.has(date)).length;
-  const partial=Boolean(goalsInfoError||goalDailyError||!primaryGoals.form||knownFormDays<trafficDates.length);
+  const partial=Boolean(goalsInfoError||goalDailyError||recentGoalError||!primaryGoals.form||knownFormDays<trafficDates.length);
   const note=`Метрика: ${trafficDates.length} дней трафика, ${goals.length} целей, достоверная статистика формы за ${knownFormDays}/${trafficDates.length} дней. Основная цель: ${primaryGoals.form?.name||'не выбрана'} (ID ${primaryGoals.form?.id||'—'}).`+
-     (goalDailyError?` Ошибка загрузки целей: ${goalDailyError.slice(0,160)}`:'');
+     ` Последние 14 дней: ${recentGoalDays} дат с данными целей.`+
+     (goalDailyError?` Ошибка годового отчёта целей: ${goalDailyError.slice(0,160)}`:'')+
+     (recentGoalError?` Ошибка короткого отчёта: ${recentGoalError}`:'');
   await logSync(env,'metrika',partial?'partial':'ok',note);
   return {message:note,partial};
 }
