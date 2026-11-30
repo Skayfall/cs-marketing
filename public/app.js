@@ -117,7 +117,7 @@
           }
         }
       };
-      await Promise.all(Array.from({length:Math.min(2,requested.length)},()=>worker()));
+      await worker();
       await Promise.all([loadData(),fetchStatus()]);
       const failures=results.filter(x=>!x.ok);
       if(progress)progress.textContent=failures.length?completed+' проверено · ошибок '+failures.length:completed+' источников проверено · данные обновлены';
@@ -162,8 +162,10 @@
     renderAll();await Promise.all([fetchStatus(),loadData()]);
     window.CSRetail?.init();
     lastForegroundRefresh=Date.now();
-    // Show cached analytics immediately; refresh stale connectors in a controlled queue.
-    setTimeout(()=>{if(currentUser)refreshStaleSources().catch(e=>showAlert(e.message,'error'))},1200);
+    // Opening the dashboard only reads saved analytics; connector updates run on cron
+    // or when the user explicitly selects a source.
+    const progress=document.getElementById('syncProgress');
+    if(progress)progress.textContent='Данные сохраняются на сервере. Автообновление работает по расписанию; здесь можно синхронизировать выбранные источники вручную.';
     checkVersion();
   }
   async function initAuth(){try{const r=await apiFetch('/api/auth/session');const d=await r.json().catch(()=>({}));if(r.ok&&d.authenticated)return showApp(d.user);showAuth();}catch(e){showAuth(`Не удалось связаться с сервером: ${e.message||'ошибка сети'}`)}}
@@ -803,7 +805,7 @@
     if(document.visibilityState!=='visible'||!currentUser||syncBusy||Date.now()-lastForegroundRefresh<10*60000)return;
     lastForegroundRefresh=Date.now();
     await Promise.all([fetchStatus(),loadData()]);
-    refreshStaleSources().catch(e=>showAlert(e.message,'error'));
+    // Focus/visibility changes only refresh cached views, never start expensive sync.
     checkVersion();
   });
   initAuth();
