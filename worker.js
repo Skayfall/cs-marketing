@@ -820,7 +820,68 @@ async function metrikaConversionsDiagnostics(env,url){
       for(const g of group)results.push({id:String(g.id),name:String(g.name||''),error:String(e?.message||e).slice(0,200)});
     }
   }
-  return json({date,counterId:String(counterId),checkedAt:new Date().toISOString(),
+  // Compare API facts with stored site goals and campaign-report conversions, by the same dates.
+  // Read only: no data correction is attempted before identifying the discrepancy.
+  const day=new Date(date+'T12:00:00Z');
+  day.setUTCDate(day.getUTCDate()-6);
+  const from=dateOnly(day);
+  const goalId=String(settings.primary_form_goal_id||'');
+  const primaryGoal=goals.find(g=>String(g.id)===goalId);
+  let liveError=null,liveRows=[];
+  try{
+    const metrics=['ym:s:visits','ym:s:anyGoalReaches'];
+    if(primaryGoal)metrics.push('ym:s:goal'+goalId+'reaches');
+    const live=await apiGet(withParams('https://api-metrika.yandex.net/stat/v1/data',{
+      ids:counterId,date1:from,date2:date,dimensions:'ym:s:date',
+      metrics:metrics.join(','),sort:'ym:s:date',limit:'30',accuracy:'full'
+    }),headers);
+    liveRows=(live.data||[]).map(row=>({
+      date:String(dimensionName(row.dimensions?.[0])||'').slice(0,10),
+      visits:row.metrics?.[0]==null?null:Number(row.metrics[0]),
+      allGoalReaches:row.metrics?.[1]==null?null:Number(row.metrics[1]),
+      selectedFormReaches:primaryGoal?(row.metrics?.[2]==null?null:Number(row.metrics[2])):null
+    })).filter(r=>/^\d{4}-\d{2}-\d{2}$/.test(r.date)&&r.date>=from&&r.date<=date);
+  }catch(e){liveError=String(e?.message||e).slice(0,240);}
+  const [stored,adRows,syncRows]=await Promise.all([
+    env.DB.prepare('SELECT date,visits,conversions AS allGoalReaches,form_submits AS selectedFormReaches,updated_at AS updatedAt FROM daily_site_metrics WHERE date BETWEEN ? AND ? ORDER BY date')
+      .bind(from,date).all(),
+    env.DB.prepare("SELECT date,campaign_id AS campaignId,name,SUM(conversions) AS conversions FROM ad_campaign_daily WHERE channel='Яндекс Директ' AND date BETWEEN ? AND ? GROUP BY date,campaign_id,name ORDER BY date,campaign_id")
+      .bind(from,date).all(),
+    env.DB.prepare("SELECT source,last_sync AS lastSync,status,message FROM sync_log WHERE source IN ('metrika','direct')")
+      .all()
+  ]);
+  const liveMap=new Map(liveRows.map(row=>[row.date,row]));
+  const storedMap=new Map((stored.results||[]).map(row=>[row.date,row]));
+  const campaignMap=new Map();
+  for(const r of adRows.results||[]){
+    const list=campaignMap.get(r.date)||[];
+    list.push({campaignId:r.campaignId,name:r.name,conversions:Number(r.conversions||0)});
+    campaignMap.set(r.date,list);
+  }
+  const comparison=[];
+  for(let offset=0;offset<7;offset++){
+    const d=new Date(from+'T12:00:00Z');d.setUTCDate(d.getUTCDate()+offset);
+    const key=dateOnly(d);
+    const api=liveMap.get(key)||null,db=storedMap.get(key)||null;
+    const campaigns=campaignMap.get(key)||[];
+    comparison.push({
+      date:key,
+      metrikaLive:api,
+      storedInApp:db,
+      directReport:{conversions:campaigns.reduce((sum,c)=>sum+c.conversions,0),campaigns},
+      verdict:liveError?'Ошибка запроса Метрики':
+        !api?'Метрика не вернула дневную строку':
+        !db?'В D1 нет строки за день':
+        primaryGoal&&api.selectedFormReaches!==null&&Number(db.selectedFormReaches)!==api.selectedFormReaches?
+          'РАСХОЖДЕНИЕ: значение выбранной цели в D1 отличается от API':
+        'Сравните разные цели Директа и сайта отдельно'
+    });
+  }
+  return json({date,from,counterId:String(counterId),checkedAt:new Date().toISOString(),
+    selectedSiteFormGoal:{id:goalId||null,name:primaryGoal?.name||null},
+    explanation:'Директ: конверсии кампаний по их рекламным целям и атрибуции. Метрика: достижения выбранной цели формы сайта. Совпадение этих метрик не предполагается.',
+    liveError,comparison,
+    sourceSyncLog:syncRows.results||[],
     definitions:{targetVisits:'Целевые визиты (ym:s:goal<ID>visits)',reaches:'Достижения цели (ym:s:goal<ID>reaches)'},
     goals:results});
 }
