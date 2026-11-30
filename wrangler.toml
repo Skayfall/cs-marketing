@@ -20,4 +20,4 @@ database_name = "cs-marketing"
 database_id = "1e17680e-1395-46d7-85c2-4a7f237fa589"
 
 [triggers]
-crons = ["15 4 * * *"]
+crons = ["15 */2 * * *"]
