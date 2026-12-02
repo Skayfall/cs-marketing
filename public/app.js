@@ -10,13 +10,14 @@
   const pct = (v, d=1) => v === null || v === undefined || !Number.isFinite(Number(v)) ? '—' : `${Number(v).toFixed(d).replace('.', ',')}%`;
   const esc = s => String(s ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
   const iso = d => new Date(d).toISOString().slice(0,10);
+  const localISO = d => {const t=new Date(d);return [t.getFullYear(),String(t.getMonth()+1).padStart(2,'0'),String(t.getDate()).padStart(2,'0')].join('-');};
   const dateRu = s => s ? new Date(`${String(s).slice(0,10)}T12:00:00`).toLocaleDateString('ru-RU',{day:'2-digit',month:'short'}) : '—';
   const dateTimeRu = s => s ? new Date(s.replace(' ','T')+'Z').toLocaleString('ru-RU') : '—';
   const duration = sec => { const s=Math.max(0,Math.round(num(sec))); return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`; };
   const clamp = (x,a,b) => Math.max(a,Math.min(b,x));
   const relDelta = (current, previous) => previous ? (current-previous)/previous*100 : null;
   const ppDelta = (current, previous) => Number.isFinite(current)&&Number.isFinite(previous) ? current-previous : null;
-  let selectedRange = (()=>{ const to=new Date(); to.setHours(12,0,0,0); const from=new Date(to); from.setDate(from.getDate()-29); return {from:iso(from),to:iso(to)}; })();
+  let selectedRange = (()=>{ const to=new Date(); to.setHours(12,0,0,0); const from=new Date(to); from.setDate(from.getDate()-29); return {from:localISO(from),to:localISO(to)}; })();
   const rangeDays = () => { const a=new Date(`${selectedRange.from}T12:00:00`),b=new Date(`${selectedRange.to}T12:00:00`); return Math.max(1,Math.round((b-a)/86400000)+1); };
   const rangeLabel = () => `${new Date(`${selectedRange.from}T12:00:00`).toLocaleDateString('ru-RU')} — ${new Date(`${selectedRange.to}T12:00:00`).toLocaleDateString('ru-RU')}`;
   const dayStart = (days, offset=0) => { const d=new Date(`${selectedRange.to}T12:00:00`); d.setHours(0,0,0,0); d.setDate(d.getDate()-(days-1)-offset); return d; };
@@ -60,6 +61,7 @@
     if(!r.ok)throw new Error(d.error||`HTTP ${r.status} · ${url}`);
     return d;
   }
+  const SYNC_CONCURRENCY=3;
   let syncBusy=false;
   let lastForegroundRefresh=0;
   // A user-requested sync should be prioritized over the remaining automatic jobs.
@@ -98,10 +100,10 @@
         while(cursor<requested.length||pendingManualSync.length){
           const manual=pendingManualSync.length>0;
           const source=manual?pendingManualSync.shift():requested[cursor++];
-          if(!source||(!manual&&processed.has(source)))continue;
+          if(!source||processed.has(source)||activeSyncSources.has(source))continue;
           processed.add(source);
           activeSyncSources.add(source);
-          if(progress)progress.textContent='Обновляется: '+syncLabel(source)+' · выполнено '+completed;
+          if(progress)progress.textContent='Обновляются: '+[...activeSyncSources].map(syncLabel).join(', ')+' · выполнено '+completed;
           updateSyncButtonStates();
           try{
             const data=await fetchJson('/api/sync/'+encodeURIComponent(source),{method:'POST',signal:AbortSignal.timeout(180000)});
@@ -117,7 +119,7 @@
           }
         }
       };
-      await worker();
+      await Promise.all(Array.from({length:Math.min(SYNC_CONCURRENCY,requested.length)},()=>worker()));
       await Promise.all([loadData(),fetchStatus()]);
       const failures=results.filter(x=>!x.ok);
       if(progress)progress.textContent=failures.length?completed+' проверено · ошибок '+failures.length:completed+' источников проверено · данные обновлены';
@@ -213,7 +215,7 @@
   }
   async function applyDateRange(from,to){
     if(!from||!to)return;
-    const a=new Date(`${from}T12:00:00`),b=new Date(`${to}T12:00:00`);if(Number.isNaN(a)||Number.isNaN(b)||a>b){showAlert('Начальная дата должна быть раньше конечной.','error');return;}
+    const a=new Date(`${from}T12:00:00`),b=new Date(`${to}T12:00:00`);if(Number.isNaN(a.getTime())||Number.isNaN(b.getTime())||a>b){showAlert('Начальная дата должна быть раньше конечной.','error');return;}
     const days=Math.floor((b-a)/86400000)+1;if(days>366){showAlert('Выберите период не длиннее 366 дней.','error');return;}
     selectedRange={from,to};
     const period=document.getElementById('periodSelect');if(period)period.value=String(days);
@@ -223,7 +225,7 @@
     showAlert('Обновляю аналитику для выбранного периода…');
     await loadRangeData(false);renderAll();window.CSRetail?.load(selectedRange.from,selectedRange.to,state.sources,state.utm);
   }
-  function setPreset(days){const to=new Date();to.setHours(12,0,0,0);const from=new Date(to);from.setDate(from.getDate()-(days-1));document.getElementById('dateFrom').value=iso(from);document.getElementById('dateTo').value=iso(to);applyDateRange(iso(from),iso(to));}
+  function setPreset(days){const to=new Date();to.setHours(12,0,0,0);const from=new Date(to);if(days===0)from.setDate(1);else from.setDate(from.getDate()-(days-1));refreshDateBounds();document.getElementById('dateFrom').value=localISO(from);document.getElementById('dateTo').value=localISO(to);void applyDateRange(localISO(from),localISO(to));}
   async function syncOne(source){await runSyncQueue([source],false);}
   async function syncAll(){
     const sources=Object.keys(AUTO_FRESH_HOURS).filter(id=>apiStatus.integrations?.[id]?.configured);
@@ -866,11 +868,31 @@
   document.getElementById('refreshBusinessCandidatesBtn')?.addEventListener('click',()=>loadBusinessCandidates(true));
   document.getElementById('businessProfileForm')?.addEventListener('submit',saveBusinessProfile);
 
+  function refreshDateBounds(){
+    const from=document.getElementById('dateFrom'),to=document.getElementById('dateTo');if(!from||!to)return;
+    const now=new Date(),min=new Date(now);min.setDate(min.getDate()-365);
+    from.min=to.min=localISO(min);from.max=to.max=localISO(now);
+  }
   function initDateRangeControls(){
     const from=document.getElementById('dateFrom'),to=document.getElementById('dateTo');if(!from||!to)return;
-    const today=iso(new Date()),min=new Date();min.setDate(min.getDate()-365);from.min=iso(min);to.min=iso(min);from.max=today;to.max=today;from.value=selectedRange.from;to.value=selectedRange.to;
+    refreshDateBounds();from.value=selectedRange.from;to.value=selectedRange.to;
     const label=document.getElementById('activeRangeLabel');if(label)label.textContent=rangeLabel();const rlabel=document.getElementById('reportRangeLabel');if(rlabel)rlabel.textContent=rangeLabel();
-    from.addEventListener('change',()=>applyDateRange(from.value,to.value));to.addEventListener('change',()=>applyDateRange(from.value,to.value));
+    const commit=changed=>{
+      refreshDateBounds();
+      if(!from.value||!to.value)return;
+      if(from.value>to.value){if(changed===from)to.value=from.value;else from.value=to.value;}
+      if(!from.validity.valid||!to.validity.valid)return;
+      void applyDateRange(from.value,to.value);
+    };
+    from.addEventListener('change',()=>commit(from));to.addEventListener('change',()=>commit(to));
+    for(const input of [from,to]){input.addEventListener('focus',refreshDateBounds);input.addEventListener('pointerdown',refreshDateBounds);}
+    window.addEventListener('focus',refreshDateBounds);
+    document.addEventListener('visibilitychange',refreshDateBounds);
+    setInterval(refreshDateBounds,60000);
+    const presets=[...document.querySelectorAll('[data-range-preset]')];
+    if(presets.length&&!document.querySelector('[data-range-preset="0"]')){
+      const month=presets[0].cloneNode(false);month.removeAttribute('id');month.dataset.rangePreset='0';month.textContent='Месяц';month.title='С начала текущего месяца по сегодня';presets[presets.length-1].after(month);
+    }
     document.querySelectorAll('[data-range-preset]').forEach(b=>b.addEventListener('click',()=>setPreset(num(b.dataset.rangePreset))));
   }
   initDateRangeControls();
