@@ -148,7 +148,7 @@
   }
   async function checkVersion(){
     try{const {version}=await fetchJson('/api/version');
-      if(version&&version!=='2.10.1'&&document.visibilityState==='visible'&&!window.CSRetail?.isImporting?.()){
+      if(version&&version!=='2.10.2'&&document.visibilityState==='visible'&&!window.CSRetail?.isImporting?.()){
         showAlert(`Выпущена новая версия ${version}. Обновляю интерфейс…`);
         window.location.reload();
       }
@@ -213,7 +213,7 @@
       if(!silent&&warnings.length)showAlert(`Период обновлён частично: ${warnings.join(' · ')}`,'');
     }catch(e){if(!silent)showAlert(e.message||'Не удалось обновить выбранный период','error');}
   }
-  async function applyDateRange(from,to){
+  async function applyDateRange(from,to,retailFirst=false){
     if(!from||!to)return;
     const a=new Date(`${from}T12:00:00`),b=new Date(`${to}T12:00:00`);if(Number.isNaN(a.getTime())||Number.isNaN(b.getTime())||a>b){showAlert('Начальная дата должна быть раньше конечной.','error');return;}
     const days=Math.floor((b-a)/86400000)+1;if(days>366){showAlert('Выберите период не длиннее 366 дней.','error');return;}
@@ -223,8 +223,19 @@
     const label=document.getElementById('activeRangeLabel');if(label)label.textContent=rangeLabel();
     const rlabel=document.getElementById('reportRangeLabel');if(rlabel)rlabel.textContent=rangeLabel();
     showAlert('Обновляю аналитику для выбранного периода…');
-    await loadRangeData(false);renderAll();window.CSRetail?.load(selectedRange.from,selectedRange.to,state.sources,state.utm);
+    const retail=window.CSRetail?.load(from,to);
+    const other=loadRangeData(false).then(()=>renderAll());
+    if(retailFirst){void other.catch(()=>{});return retail;}
+    await Promise.all([other,retail]);
   }
+  window.CSMarketingSetRetailRange=(from,to)=>{
+    const days=(Date.parse(to+'T12:00:00Z')-Date.parse(from+'T12:00:00Z'))/86400000+1;
+    if(!Number.isFinite(days)||days<1||days>366)throw Error('Выберите период не длиннее 366 дней.');
+    refreshDateBounds();
+    const start=document.getElementById('dateFrom'),end=document.getElementById('dateTo');
+    start.value=from;end.value=to;
+    return applyDateRange(from,to,true);
+  };
   function setPreset(days){const to=new Date();to.setHours(12,0,0,0);const from=new Date(to);if(days===0)from.setDate(1);else from.setDate(from.getDate()-(days-1));refreshDateBounds();document.getElementById('dateFrom').value=localISO(from);document.getElementById('dateTo').value=localISO(to);void applyDateRange(localISO(from),localISO(to));}
   async function syncOne(source){await runSyncQueue([source],false);}
   async function syncAll(){
@@ -823,7 +834,7 @@
     document.getElementById('syncLogTable').innerHTML=(state.syncLog||[]).length?(state.syncLog||[]).map(x=>`<tr><td>${esc(x.source)}</td><td>${esc(dateTimeRu(x.lastSync))}</td><td>${pill(statusLabel(x.status),x.status==='ok'?'good':x.status==='error'?'bad':'warn')}</td><td>${esc(x.message||'')}</td></tr>`).join(''):'<tr><td colspan="4" class="empty-cell">Журнал пока пуст.</td></tr>';renderHealth();}
 
   function renderAll(){renderOverview();renderPerformance();renderSite();renderBusiness();renderSeo();renderAds();renderSocial();renderEmail();renderTasks();renderReports();renderIntegrations();}
-  function navigate(view){document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===view));if(view==='retail')window.CSRetail?.load(selectedRange.from,selectedRange.to);document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.view===view));const copy={overview:['Обзор','Состояние сайта, обращения и то, как люди вас находят.'],performance:['Эффективность','Пьедестал каналов: где больше результата, качества и отдачи от усилий и бюджета.'],site:['Сайт','Полная Метрика: поведение, источники, страницы, цели, UTM и поисковые фразы.'],retail:['Розница','ВсеИнструменты: аналитика сводных Excel-отчётов, выручка, SKU и динамика периодов.'],business:['Яндекс Карты','Профиль компании: посещаемость, целевые действия, маршруты и запросы из Яндекс Бизнеса.'],seo:['SEO','Яндекс Вебмастер + Google Search Console: запросы, позиции, CTR, индексация и план изменений.'],ads:['Реклама','Яндекс Директ и VK Реклама: деньги, качество трафика и результат.'],social:['Соцсети','VK, Telegram, MAX и Дзен: публикации, просмотры, темы, форматы и рекомендации по каждому посту.'],email:['Email','UniSender: доставляемость, открытия, клики, ссылки и качество рассылок.'],tasks:['Рабочее пространство','Канбан, чек-листы, заметки и рекомендации, связанные с реальной аналитикой.'],reports:['Отчёты','Сводный PDF, комментарий по данным и выгрузки для дальнейшего анализа.'],integrations:['Интеграции','Состояние API, runtime-параметры и журнал синхронизаций.']}[view];document.getElementById('pageTitle').textContent=copy[0];document.getElementById('pageSubtitle').textContent=copy[1];document.getElementById('sidebar').classList.remove('open');}
+  function navigate(view){document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===view));if(view==='retail')window.CSRetail?.load(selectedRange.from,selectedRange.to);document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.view===view));const copy={overview:['Обзор','Состояние сайта, обращения и то, как люди вас находят.'],performance:['Эффективность','Пьедестал каналов: где больше результата, качества и отдачи от усилий и бюджета.'],site:['Сайт','Полная Метрика: поведение, источники, страницы, цели, UTM и поисковые фразы.'],retail:['Розница','ВсеИнструменты: продажи, посещения розничного раздела и переходы к товарам.'],business:['Яндекс Карты','Профиль компании: посещаемость, целевые действия, маршруты и запросы из Яндекс Бизнеса.'],seo:['SEO','Яндекс Вебмастер + Google Search Console: запросы, позиции, CTR, индексация и план изменений.'],ads:['Реклама','Яндекс Директ и VK Реклама: деньги, качество трафика и результат.'],social:['Соцсети','VK, Telegram, MAX и Дзен: публикации, просмотры, темы, форматы и рекомендации по каждому посту.'],email:['Email','UniSender: доставляемость, открытия, клики, ссылки и качество рассылок.'],tasks:['Рабочее пространство','Канбан, чек-листы, заметки и рекомендации, связанные с реальной аналитикой.'],reports:['Отчёты','Сводный PDF, комментарий по данным и выгрузки для дальнейшего анализа.'],integrations:['Интеграции','Состояние API, runtime-параметры и журнал синхронизаций.']}[view];document.getElementById('pageTitle').textContent=copy[0];document.getElementById('pageSubtitle').textContent=copy[1];document.getElementById('sidebar').classList.remove('open');}
   function shortUrl(v){try{const u=new URL(v);return u.pathname==='/'?u.hostname:`${u.hostname}${u.pathname}`;}catch{return truncate(v,58)}}
   function truncate(s,n){const x=String(s||'');return x.length>n?`${x.slice(0,n-1)}…`:x;}
   function hash(s){let h=2166136261;for(const c of String(s)){h^=c.charCodeAt(0);h=Math.imul(h,16777619)}return (h>>>0).toString(36);}

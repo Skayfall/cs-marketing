@@ -44,7 +44,7 @@
 <button class="nav-item" data-view="reports"><span class="nav-glyph">⇩</span><span>Отчёты</span></button>
 <button class="nav-item" data-view="integrations"><span class="nav-glyph">⚙</span><span>Интеграции</span></button>
 </nav>
-<div class="sidebar-bottom"><div class="app-version">CS Marketing v2.10.0 · рабочий центр</div>
+<div class="sidebar-bottom"><div class="app-version">CS Marketing v2.10.2 · рабочий центр</div>
 <div class="sync-pill"><span class="dot" id="syncDot"></span><span id="syncText">Проверяю источники…</span></div>
 <div class="account-row"><span class="account-avatar">A</span><div><strong id="accountName">admin</strong><span>доступ к кабинету</span></div></div>
 <button class="ghost-btn full logout-btn" id="logoutBtn">Выйти</button>
@@ -119,8 +119,8 @@
 </div>
 </section>
 <section class="view" id="retail">
-  <div class="retail-intro"><div><div class="eyebrow">Розница · ВсеИнструменты</div><h2>Продажи по Excel-отчётам</h2>
-    <p class="muted">Данные из выгрузок ВсеИнструменты. Сводные отчёты содержат результаты по артикулам за указанный период. Используй общий фильтр дат сверху.</p></div><button id="retailTopUploadBtn" class="primary-btn retail-upload-action" type="button" aria-controls="retailFile">Загрузить Excel-файл</button></div>
+  <div class="retail-intro"><div><div class="eyebrow">Розница · ВсеИнструменты</div><h2>Розничные продажи и трафик</h2>
+    <p class="muted">Данные из выгрузок ВсеИнструменты. Сводные отчёты содержат результаты по артикулам за указанный период. Посещения и цели сайта берутся из Яндекс Метрики. Используй общий фильтр дат сверху.</p></div><button id="retailTopUploadBtn" class="primary-btn retail-upload-action" type="button" aria-controls="retailFile">Загрузить Excel-файл</button></div>
   <article class="panel retail-upload-panel">
     <div class="panel-head"><div><div class="eyebrow">Импорт</div><h3>Загрузить отчёт ВсеИнструменты</h3>
       <p class="muted">Поддерживается Excel .xlsx с периодом в шапке, выручкой без НДС, количеством, артикулом и маржинальностью. Файл обрабатывается локально в браузере; строки сохраняются в Cloudflare D1.</p></div></div>
@@ -139,6 +139,7 @@
       <p id="retailPreviewNote" class="muted retail-small"></p><div class="button-row"><button class="primary-btn" id="retailImportBtn" type="button">Сохранить отчёт</button></div>
     </div>
   </article>
+  <article class="panel"><div class="panel-head"><div><div class="eyebrow">Актуальность продаж</div><h3>Последний загруженный отчёт</h3><p class="muted" id="retailLatestReport">Загрузка…</p></div><button class="secondary-btn" id="retailLatestBtn" type="button" disabled>Открыть период отчёта</button></div></article>
   <div class="metric-grid" id="retailMetrics"></div>
   <div class="two-col wide-left">
     <article class="panel chart-panel"><div class="panel-head"><div><div class="eyebrow">Динамика продаж</div><h3>Выручка по отчётным периодам</h3></div></div>
@@ -146,6 +147,13 @@
     <article class="panel"><div class="panel-head"><div><div class="eyebrow">Методика</div><h3>Что показывают цифры</h3></div></div>
       <div id="retailDataQuality" class="retail-quality muted">Загрузка данных…</div></article>
   </div>
+  <article class="panel"><div class="panel-head"><div><div class="eyebrow">Яндекс Метрика · розница</div><h3>Посещаемость и переходы к покупке</h3><p class="muted" id="retailTrafficState" role="status">Загрузка Метрики…</p></div><button class="secondary-btn" id="retailTrafficReloadBtn" type="button">Обновить Метрику</button></div>
+    <div class="metric-grid" id="retailTrafficMetrics"></div>
+    <div class="chart-wrap"><canvas id="retailTrafficChart"></canvas></div>
+    <p class="muted retail-small">Посещения /retail/ считаются по визитам, в которых открывали розничную страницу. Цели — действия на сайте CS-Trade за те же даты; один визит может содержать несколько кликов. Эти переходы не доказывают покупку на ВсеИнструменты.</p>
+    <h4>Дополнительные розничные счётчики</h4><div class="table-scroll"><table><thead><tr><th>Счётчик</th><th>Визиты</th><th>Посетители</th><th>Статус</th></tr></thead><tbody id="retailCountersTable"><tr><td colspan="4" class="empty-cell">Загрузка…</td></tr></tbody></table></div>
+    <p class="muted retail-small">Показатели разных счётчиков не складываются: одна и та же аудитория может учитываться в нескольких источниках.</p>
+  </article>
   <article class="panel"><div class="panel-head"><div><div class="eyebrow">Ассортимент из отчётов</div><h3>ТОП товаров по выручке</h3>
     <p class="muted">Данные по SKU из загруженных файлов. Сортировка по выручке без НДС с учётом отрицательных корректировок.</p></div></div>
     <div class="table-scroll"><table><thead><tr><th>Наименование</th><th>Артикул</th><th>Шт.</th><th>Выручка</th><th>Доля</th><th>Маржинальность</th></tr></thead>
@@ -155,7 +163,7 @@
     <button class="secondary-btn" id="retailReloadBtn" type="button">Обновить список</button></div>
     <div class="table-scroll"><table><thead><tr><th>Файл</th><th>Период</th><th>SKU-строк</th><th>Выручка без НДС</th><th>Загружен</th><th></th></tr></thead>
       <tbody id="retailImportsTable"><tr><td colspan="6" class="empty-cell">Отчётов пока нет.</td></tr></tbody></table></div>
-    <p class="muted retail-small">Пересекающиеся сводные периоды блокируются: повторная загрузка без замены исказит выручку. Для сравнения с прошлым месяцем нужны отчёты за сопоставимые даты.</p>
+    <p class="muted retail-small">Накопительные отчёты сохраняются в истории. Для расчётов выбирается актуальный снимок, пересекающиеся отчёты не суммируются. Для сравнения с прошлым месяцем нужны отчёты за сопоставимые даты.</p>
   </article>
 </section>
 <section class="view" id="business">
@@ -304,7 +312,7 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/html2pdf.js@0.10.2/dist/html2pdf.bundle.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
-<script src="/retail.js?v=2.10.1"></script>
-<script src="/app.js?v=2.10.1-direct-conversions"></script>
+<script src="/retail.js?v=2.10.2"></script>
+<script src="/app.js?v=2.10.2"></script>
 </body>
 </html>

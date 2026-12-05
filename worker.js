@@ -1,5 +1,5 @@
 // CS Marketing by skayfall v2.10.0 — period report analytics and Metrika counter diagnostics
-const APP_VERSION = "2.10.1";
+const APP_VERSION = "2.10.2";
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 const SESSION_COOKIE = 'cs_marketing_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 4;
@@ -70,6 +70,7 @@ async function handleApi(request, env, ctx, url) {
   if (request.method === 'GET' && url.pathname === '/api/webmaster/search-diagnostics') return webmasterSearchDiagnostics(env);
   if (request.method === 'GET' && url.pathname === '/api/metrika/counters') return listMetrikaCounters(env);
   if (request.method === 'GET' && url.pathname === '/api/metrika/conversions-diagnostics') return metrikaConversionsDiagnostics(env,url);
+  if (request.method === 'GET' && url.pathname === '/api/retail/traffic') return retailTrafficAnalytics(url, env);
   if (request.method === 'GET' && url.pathname === '/api/retail/reports') return retailPeriodAnalytics(url, env);
   if (request.method === 'POST' && url.pathname === '/api/retail/reports/import/start') return retailPeriodStart(request, env);
   if (request.method === 'POST' && url.pathname === '/api/retail/reports/import/chunk') return retailPeriodChunk(request, env);
@@ -2490,7 +2491,8 @@ async function importRows(request, env) {
 
 function retailIsoDate(value) {
   const raw = String(value || '').slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(Date.parse(raw + 'T12:00:00Z')))
+  const parsed = new Date(raw + 'T12:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0,10)!==raw)
     throw new Error('У строки отсутствует корректная дата продажи в формате ГГГГ-ММ-ДД');
   return raw;
 }
@@ -2616,8 +2618,14 @@ async function retailPeriodStart(request,env) {
   const sheet=String(b.sheet||'').slice(0,120),rows=Number(b.rows||0);
   if(!/^[0-9a-f]{64}$/.test(hash)||!filename||!Number.isInteger(rows)||rows<1||rows>40000)
     return json({error:'Неверные параметры отчёта. Допустимо 1–40000 строк.'},400);
-  const old=await env.DB.prepare('SELECT filename,status FROM retail_period_imports WHERE file_hash=?').bind(hash).first();
-  if(old)return json({error:`Файл уже загружен: ${old.filename} (${old.status}). При необходимости сначала удалите его.`},409);
+  const old=await env.DB.prepare('SELECT id,filename,status,sheet,period_from,period_to,declared_rows FROM retail_period_imports WHERE file_hash=?').bind(hash).first();
+  if(old){
+    if(old.period_from===from&&old.period_to===to&&old.sheet===sheet&&Number(old.declared_rows)===rows){
+      if(old.status==='pending')return json({ok:true,importId:old.id,resumed:true});
+      if(old.status==='complete')return json({ok:true,importId:old.id,alreadyComplete:true});
+    }
+    return json({error:`Файл уже загружен: ${old.filename} (${old.status}). Для другого периода или листа сначала удалите старый импорт вручную.`},409);
+  }
   const reportDate=b.reportDate?retailIsoDate(b.reportDate):null;
   const id=crypto.randomUUID();
   await env.DB.prepare('INSERT INTO retail_period_imports(id,file_hash,filename,sheet,period_from,period_to,report_date,declared_rows) VALUES(?,?,?,?,?,?,?,?)')
@@ -2648,6 +2656,7 @@ async function retailPeriodChunk(request,env) {
 async function retailPeriodFinish(request,env) {
   const b=await request.json().catch(()=>({})),id=String(b.importId||'');
   const imp=await env.DB.prepare('SELECT * FROM retail_period_imports WHERE id=?').bind(id).first();
+  if(imp?.status==='complete')return json({ok:true,imported:Number(imp.row_count),from:imp.period_from,to:imp.period_to});
   if(!imp||imp.status!=='pending')return json({error:'Незавершённый импорт не найден.'},404);
   const actual=await env.DB.prepare('SELECT COUNT(*) AS n FROM retail_period_items WHERE import_id=?').bind(id).first();
   if(Number(actual.n)!==Number(imp.declared_rows))return json({error:`Получено ${actual.n} из ${imp.declared_rows} строк. Импорт не завершён.`},409);
@@ -2681,7 +2690,7 @@ async function retailPeriodAnalytics(url,env) {
   catch(e){return json({error:e.message},400);}
   const q=(sql,...args)=>env.DB.prepare(sql).bind(...args).all().then(r=>r.results||[]);
   const imports=await q(`SELECT i.id,i.filename,i.sheet,i.period_from AS periodFrom,i.period_to AS periodTo,i.report_date AS reportDate,
-    i.row_count AS rowCount,i.status,i.created_at AS createdAt,
+    i.row_count AS rowCount,i.status,i.created_at AS createdAt,i.completed_at AS completedAt,i.rowid AS importOrder,
     COALESCE(SUM(s.revenue),0) AS revenue,COALESCE(SUM(s.quantity),0) AS quantity,
     COALESCE(SUM(CASE WHEN s.revenue>0 THEN s.revenue ELSE 0 END),0) AS gross,
     COALESCE(SUM(CASE WHEN s.revenue<0 THEN -s.revenue ELSE 0 END),0) AS negative,
@@ -2689,12 +2698,14 @@ async function retailPeriodAnalytics(url,env) {
     COALESCE(SUM(CASE WHEN s.revenue>0 AND s.margin_pct BETWEEN -200 AND 100 THEN s.revenue ELSE 0 END),0) AS marginDenominator,
     SUM(CASE WHEN s.margin_pct IS NOT NULL AND (s.margin_pct < -200 OR s.margin_pct > 100) THEN 1 ELSE 0 END) AS marginOutliers
     FROM retail_period_imports i LEFT JOIN retail_period_items s ON i.id=s.import_id
-    GROUP BY i.id ORDER BY i.period_from DESC,i.created_at DESC LIMIT 100`);
+    GROUP BY i.id ORDER BY i.period_from DESC,i.created_at DESC`);
   const complete=imports.filter(x=>x.status==='complete');
   // A later cumulative export replaces an earlier snapshot for calculations.
   // Distinct non-overlapping report periods may still be added together.
-  const sorted=complete.slice().sort((a,b)=>
-    b.periodTo.localeCompare(a.periodTo)||b.createdAt.localeCompare(a.createdAt)||b.id.localeCompare(a.id));
+  const newest=(a,b)=>b.periodTo.localeCompare(a.periodTo)||
+    String(b.completedAt||b.createdAt).localeCompare(String(a.completedAt||a.createdAt))||
+    b.createdAt.localeCompare(a.createdAt)||Number(b.importOrder)-Number(a.importOrder)||b.id.localeCompare(a.id);
+  const sorted=complete.slice().sort(newest);
   const selected=[],superseded=[],partial=[];
   for(const imp of sorted){
     if(imp.periodFrom<from||imp.periodTo>to){
@@ -2717,19 +2728,18 @@ async function retailPeriodAnalytics(url,env) {
     SUM(s.revenue) AS revenue,SUM(s.quantity) AS quantity,
     SUM(CASE WHEN s.revenue>0 AND s.margin_pct BETWEEN -200 AND 100 THEN s.revenue*s.margin_pct ELSE 0 END) AS marginNumerator,
     SUM(CASE WHEN s.revenue>0 AND s.margin_pct BETWEEN -200 AND 100 THEN s.revenue ELSE 0 END) AS marginDenominator
-    FROM retail_period_items s WHERE s.import_id IN (${ids.map(()=>'?').join(',')})
-    GROUP BY COALESCE(NULLIF(s.sku,''),s.product_name) ORDER BY revenue DESC LIMIT 60`,...ids):[];
+    FROM retail_period_items s WHERE s.import_id IN (SELECT value FROM json_each(?))
+    GROUP BY COALESCE(NULLIF(s.sku,''),s.product_name) ORDER BY revenue DESC LIMIT 60`,JSON.stringify(ids)):[];
   const mostRecent=selected.slice().sort((a,b)=>b.periodTo.localeCompare(a.periodTo))[0];
   const expected=mostRecent?retailPriorPeriod(mostRecent.periodFrom,mostRecent.periodTo):null;
-  const previous=expected?complete.find(x=>x.periodFrom===expected.from&&x.periodTo===expected.to):null;
+  const previous=expected?sorted.find(x=>x.periodFrom===expected.from&&x.periodTo===expected.to):null;
   const comparison={current:mostRecent||null,previous:previous||null,expected:expected||null,
     changePct:previous&&Number(previous.revenue)!==0?(Number(mostRecent.revenue)/Number(previous.revenue)-1)*100:null};
   // Compare successive snapshots only when their start dates match.
   // This isolates newly accumulated revenue without counting the same sales twice.
   const snapshotPrevious=mostRecent?sorted.find(x=>x.id!==mostRecent.id&&
     x.periodFrom===mostRecent.periodFrom&&
-    (x.periodTo<mostRecent.periodTo||(x.periodTo===mostRecent.periodTo&&
-      (x.createdAt<mostRecent.createdAt||(x.createdAt===mostRecent.createdAt&&x.id<mostRecent.id))))):null;
+    newest(mostRecent,x)<0):null;
   const snapshotComparison={
     current:mostRecent||null,previous:snapshotPrevious||null,
     revenueDelta:snapshotPrevious?Number(mostRecent.revenue)-Number(snapshotPrevious.revenue):null,
@@ -2737,8 +2747,98 @@ async function retailPeriodAnalytics(url,env) {
     changePct:snapshotPrevious&&Number(snapshotPrevious.revenue)!==0?
       (Number(mostRecent.revenue)/Number(snapshotPrevious.revenue)-1)*100:null
   };
-  return json({from,to,imports,selectedIds:ids,partial,superseded,summary,products,comparison,snapshotComparison,
-    history:complete.slice().sort((a,b)=>a.periodTo.localeCompare(b.periodTo)||a.createdAt.localeCompare(b.createdAt)).slice(-30)});
+  const latestImport=complete.slice().sort((a,b)=>
+    String(b.completedAt||b.createdAt).localeCompare(String(a.completedAt||a.createdAt))||Number(b.importOrder)-Number(a.importOrder)||newest(a,b))[0]||null;
+  return json({from,to,imports,latestImport,selectedIds:ids,partial,superseded,summary,products,comparison,snapshotComparison,
+    history:sorted.filter(x=>x.periodFrom>=from&&x.periodTo<=to).slice(0,30).reverse()});
+}
+
+/* -------------------- RETAIL: METRIKA TRAFFIC AND GOALS -------------------- */
+
+// The site module sends these exact reachGoal identifiers to this counter.
+// Management API resolves their numeric IDs; never guess IDs from unrelated goals.
+const RETAIL_SITE_COUNTER='111545877';
+const RETAIL_GOALS=[
+  {key:'product',event:'retail_product_click',name:'Розница — переход на товар ВИ'},
+  {key:'similar',event:'retail_similar_click',name:'Розница — поиск похожих товаров'}
+];
+function retailGoalMatch(goals,def){
+  const active=goals.filter(g=>String(g.status||'').toLowerCase()!=='deleted'&&/^\d+$/.test(String(g.id)));
+  const matches=active.filter(g=>(g.conditions||[]).some(c=>String(c.url||'')===def.event));
+  return matches.length===1?matches[0]:null;
+}
+function retailApiNumber(value){
+  return value!==null&&value!==undefined&&Number.isFinite(Number(value))?Number(value):null;
+}
+async function retailTrafficAnalytics(url,env){
+  let from,to;
+  try{[from,to]=retailPeriodBounds(url.searchParams.get('from'),url.searchParams.get('to'));}
+  catch(e){return json({error:e.message},400);}
+  if(!env.YANDEX_TOKEN)return json({error:'Не настроен YANDEX_TOKEN для Метрики.'},400);
+  const headers={Authorization:'OAuth '+env.YANDEX_TOKEN};
+  const base='https://api-metrika.yandex.net/stat/v1/data';
+  const report=(id,params)=>apiGet(withParams(base,{ids:id,date1:from,date2:to,accuracy:'full',lang:'ru',...params}),headers);
+  const errors=e=>String(e?.message||e).slice(0,400);
+  const totals=(data,n)=>{
+    const values=Array.from({length:n},(_,i)=>retailApiNumber(data.totals?.[i]));
+    if(values.some(v=>v===null))throw Error('Метрика не вернула итоговые показатели');
+    return values;
+  };
+  const daily=(data,n)=>(data.data||[]).map(row=>{
+    const date=String(dimensionName(row.dimensions?.[0])||'').slice(0,10);
+    return {date,values:Array.from({length:n},(_,i)=>retailApiNumber(row.metrics?.[i]))};
+  }).filter(x=>/^\d{4}-\d{2}-\d{2}$/.test(x.date)&&x.date>=from&&x.date<=to);
+  const retailVisits=async()=>{
+    try{
+      const data=await report(RETAIL_SITE_COUNTER,{metrics:'ym:s:visits,ym:s:users',dimensions:'ym:s:date',
+        filters:"EXISTS(ym:pv:URL=@'/retail/')",sort:'ym:s:date',limit:400});
+      const [visits,users]=totals(data,2);
+      return {visits,users,daily:daily(data,2).map(x=>({date:x.date,visits:x.values[0]})),sampled:!!data.sampled};
+    }catch(e){return {visits:null,users:null,daily:[],error:errors(e)};}
+  };
+  const retailGoals=async()=>{
+    let goals;
+    try{
+      const info=await apiGet('https://api-metrika.yandex.net/management/v1/counter/'+RETAIL_SITE_COUNTER+'/goals',headers);
+      goals=Array.isArray(info.goals)?info.goals:[];
+    }catch(e){return RETAIL_GOALS.map(def=>({...def,reaches:null,visits:null,error:errors(e)}));}
+    const resolved=RETAIL_GOALS.map(def=>{
+      const g=retailGoalMatch(goals,def);
+      return {...def,id:g?String(g.id):null,reaches:null,visits:null,
+        error:g?null:'Цель с идентификатором '+def.event+' не найдена однозначно в счётчике '+RETAIL_SITE_COUNTER};
+    });
+    const valid=resolved.filter(x=>x.id);
+    if(valid.length){
+      try{
+        const metrics=valid.flatMap(x=>['ym:s:goal'+x.id+'reaches','ym:s:goal'+x.id+'visits']);
+        const data=await report(RETAIL_SITE_COUNTER,{metrics:metrics.join(','),dimensions:'ym:s:date',sort:'ym:s:date',limit:400});
+        const values=totals(data,metrics.length),days=daily(data,metrics.length);
+        valid.forEach((x,i)=>Object.assign(x,{reaches:values[i*2],visits:values[i*2+1],sampled:!!data.sampled,
+          daily:days.map(d=>({date:d.date,reaches:d.values[i*2],visits:d.values[i*2+1]}))}));
+      }catch(e){valid.forEach(x=>x.error=errors(e));}
+    }
+    return resolved;
+  };
+  const configured=[...new Set(String(env.METRIKA_RETAIL_COUNTER_IDS||'').split(',').map(x=>x.trim()).filter(Boolean))];
+  const additional=async()=>{
+    const result=[];
+    // Query counters separately to avoid double-counting sessions or users across counters.
+    for(const group of chunks(configured,4)){
+      const rows=await Promise.all(group.map(async id=>{
+        if(id===RETAIL_SITE_COUNTER)return {id,skipped:true,error:'Основной счётчик уже представлен статистикой /retail/; общий трафик сайта не считается розничным.'};
+        if(!/^\d+$/.test(id))return {id,error:'Некорректный ID счётчика'};
+        try{
+          const data=await report(id,{metrics:'ym:s:visits,ym:s:users'});
+          const [visits,users]=totals(data,2);
+          return {id,visits,users,sampled:!!data.sampled};
+        }catch(e){return {id,visits:null,users:null,error:errors(e)};}
+      }));
+      result.push(...rows);
+    }
+    return result;
+  };
+  const [site,goals,counters]=await Promise.all([retailVisits(),retailGoals(),additional()]);
+  return json({from,to,counterId:RETAIL_SITE_COUNTER,site,goals,counters,fetchedAt:new Date().toISOString()});
 }
 
 /* -------------------- INTEGRATION RESOLUTION -------------------- */

@@ -20,11 +20,11 @@
     marginPct:[/маржинальност/i,/^маржа %$/i,/^margin/i]
   };
   let book=null,sheet=null,selectedFile=null,sha=null,rows=[],headers=[],headerIndex=0,mapping={},suggestedPeriod=null;
-  let dashboard={imports:[],products:[],history:[],summary:{},partial:[]},fromDate='',toDate='',chart=null,importing=false,initDone=false;
+  let dashboard={imports:[],products:[],history:[],summary:{},partial:[]},fromDate='',toDate='',chart=null,trafficChart=null,importing=false,initDone=false,requestId=0,trafficRequestId=0;
   function setUpload(message,style=''){const node=$('retailUploadState');node.textContent=message;node.className='retail-upload-state '+style;}
   async function req(url,method='GET',body){
     const response=await fetch(url,{method,credentials:'include',cache:'no-store',headers:body?{'Content-Type':'application/json'}:{},
-      body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(method==='GET'?25000:45000)});
+      body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(url.startsWith('/api/retail/traffic')?75000:method==='GET'?25000:45000)});
     const payload=await response.json().catch(()=>({}));
     if(!response.ok)throw new Error(payload.error||`HTTP ${response.status}`);
     return payload;
@@ -129,7 +129,7 @@
       if(!cells.length||cells.every(x=>String(x??'').trim()===''))continue;
       const value=key=>mapping[key]>=0?cells[mapping[key]]:'';
       const title=String(value('product')||'').trim(),sku=String(value('sku')||'').trim();
-      if(!title&&!sku)continue;
+      if(!title&&!sku||/^(итого|всего|total)(?:\s|:|$)/i.test(title)&&!sku)continue;
       const revenue=toNumber(value('revenue')),quantity=toNumber(value('quantity'));
       if(!Number.isFinite(revenue)||!Number.isFinite(quantity)){
         // Blank subtotal/footer rows are ignored; SKU rows with broken amounts are reported as errors.
@@ -181,19 +181,26 @@
       const startResult=await req('/api/retail/reports/import/start','POST',{hash:sha,filename:selectedFile.name,
         sheet:sheet.name,periodFrom:start,periodTo:end,reportDate:suggestedPeriod?.reportDate||'',rows:valid.length});
       id=startResult.importId;
-      for(let i=0;i<valid.length;i+=75){
-        await req('/api/retail/reports/import/chunk','POST',{importId:id,rows:valid.slice(i,i+75)});
-        setUpload(`Сохраняю отчёт: ${integer(Math.min(i+75,valid.length))} из ${integer(valid.length)} строк…`);
+      if(!startResult.alreadyComplete){
+        for(let i=0;i<valid.length;i+=75){
+          await req('/api/retail/reports/import/chunk','POST',{importId:id,rows:valid.slice(i,i+75)});
+          setUpload(`Сохраняю отчёт: ${integer(Math.min(i+75,valid.length))} из ${integer(valid.length)} строк…`);
+        }
+        await req('/api/retail/reports/import/finish','POST',{importId:id});
       }
-      await req('/api/retail/reports/import/finish','POST',{importId:id});
-      await load(fromDate,toDate);
-      setUpload(`Файл сохранён в D1: ${readable(start)}–${readable(end)}, ${integer(valid.length)} строк.`, 'good');
       $('retailFile').value='';selectedFile=null;$('retailMappingPanel').hidden=true;
-    }catch(e){setUpload(`Импорт не завершён: ${e.message}. ${id?'Незавершённый импорт можно удалить в истории.':''}`,'bad');await load(fromDate,toDate).catch(()=>{});}
+      let refreshed=false;
+      try{refreshed=await openReportPeriod(start,end);}catch(e){setUpload('Отчёт сохранён, но период не открыт: '+e.message,'bad');return;}
+      const saved=startResult.alreadyComplete?'Этот файл уже сохранён':'Файл сохранён в D1';
+      setUpload(`${saved}: ${readable(start)}–${readable(end)}, ${integer(valid.length)} строк. ${refreshed?'Статистика за период обновлена.':'Обновить таблицы пока не удалось; нажмите «Обновить список».'}`,refreshed?'good':'bad');
+    }catch(e){setUpload(`Импорт не завершён: ${e.message}. ${id?'Нажмите «Сохранить отчёт» ещё раз для продолжения.':''}`,'bad');await load(fromDate,toDate).catch(()=>{});}
     finally{importing=false;$('retailImportBtn').disabled=!selectedFile;}
   }
   function render(){
     const s=dashboard.summary||{},selected=dashboard.imports?.filter(x=>dashboard.selectedIds?.includes(x.id))||[];
+    const latest=dashboard.latestImport,latestSelected=!!latest&&dashboard.selectedIds?.includes(latest.id);
+    $('retailLatestReport').textContent=latest?`${latest.filename} · ${readable(latest.periodFrom)}–${readable(latest.periodTo)} · ${money(latest.revenue)} · ${latestSelected?'учтён в выбранном периоде':'не входит в текущий расчёт; откройте период отчёта'}`:'Завершённых отчётов пока нет.';
+    $('retailLatestBtn').disabled=!latest;
     const comp=dashboard.comparison||{},snap=dashboard.snapshotComparison||{},amount=num(s.revenue),ratio=comp.changePct;
     const cmpNote=comp.previous?`К ${readable(comp.previous.periodFrom)}–${readable(comp.previous.periodTo)}.`:
       comp.expected?`Для сравнения нужен отчёт ${readable(comp.expected.from)}–${readable(comp.expected.to)}.`:
@@ -202,12 +209,12 @@
       'Загрузите следующую накопительную выгрузку с той же датой начала.';
     const signedMoney=v=>`${v>0?'+':''}${money(v)}`;
     const cards=[
-      ['Выручка без НДС',money(amount),'Актуальные снимки за выбранный период, без повторного суммирования'],
+      ['Выручка без НДС',selected.length?money(amount):'—','Актуальные снимки за выбранный период, без повторного суммирования'],
       ['Прирост с предыдущего отчёта',snap.revenueDelta===null||snap.revenueDelta===undefined?'—':signedMoney(snap.revenueDelta),snapNote],
       ['Динамика к прошлому месяцу',ratio===null||ratio===undefined?'—':`${ratio>0?'+':''}${integer(ratio)}%`,cmpNote],
-      ['Продажи, шт.',integer(s.quantity||0),'Количество с учётом отрицательных корректировок'],
-      ['Товарных строк',integer(s.positions||0),'SKU-строки из актуальных отчётов'],
-      ['Отрицательные корректировки',money(s.negative||0),'Отрицательная выручка; тип операции в файле не указан'],
+      ['Продажи, шт.',selected.length?integer(s.quantity||0):'—','Количество с учётом отрицательных корректировок'],
+      ['Товарных строк',selected.length?integer(s.positions||0):'—','SKU-строки из актуальных отчётов'],
+      ['Отрицательные корректировки',selected.length?money(s.negative||0):'—','Отрицательная выручка; тип операции в файле не указан'],
       ['Маржинальность (расчётная)',s.marginPct===null||s.marginPct===undefined?'—':integer(s.marginPct)+'%', 'Взвешена по положительной выручке с заполненным процентом']
     ];
     $('retailMetrics').innerHTML=cards.map(([name,value,note])=>`<article class="metric-card"><div class="metric-top"><div class="metric-title">${esc(name)}</div></div><div class="metric-value">${esc(value)}</div><div class="metric-note">${esc(note)}</div></article>`).join('');
@@ -218,18 +225,18 @@
       return `<tr><td>${esc(x.product)}</td><td>${esc(x.sku||'—')}</td><td>${integer(x.quantity)}</td><td>${money(x.revenue)}</td><td>${esc(share)}</td><td>${esc(margin)}</td></tr>`;
     }).join(''):'<tr><td colspan="6" class="empty-cell">Нет загруженных отчётов в выбранном периоде.</td></tr>';
     const parts=[];
-    parts.push(`<strong>${integer(selected.length)} отчётов</strong> полностью попадают в выбранные даты ${esc(readable(fromDate))}–${esc(readable(toDate))}.`);
+    parts.push(`<strong>${integer(selected.length)} отчётов</strong> учтено в выбранных датах ${esc(readable(fromDate))}–${esc(readable(toDate))}.`);
     parts.push('Отчёты содержат суммы за период по SKU. Точные даты покупок и число заказов отсутствуют. График построен по периодам отчётов.');
     parts.push('Выручка указана без НДС. Отрицательные корректировки выделены отдельно; их нельзя однозначно считать возвратами. Маржинальность взвешена по положительной выручке, поэтому не является рассчитанной чистой прибылью.');
     if(s.marginCoverage>0)parts.push(`Доля положительной выручки с корректно интерпретируемой маржинальностью: ${integer(100*num(s.marginCoverage)/(num(s.gross)||1))}%.`);
     if(s.marginOutliers)parts.push(`<strong class="retail-attention">Аномальная маржинальность: ${integer(s.marginOutliers)} строк. Сохраняем их продажи, но исключаем экстремальные проценты за пределами −200…100% из расчёта средневзвешенного показателя.</strong>`);
-    if((dashboard.superseded||[]).length)parts.push(`<strong>${dashboard.superseded.length} более ранних накопительных отчётов сохранены в истории, но исключены из общей выручки во избежание повторного подсчёта.</strong>`);
+    if((dashboard.superseded||[]).length)parts.push(`<strong>${dashboard.superseded.length} пересекающихся отчётов сохранены в истории, но исключены из общей выручки во избежание повторного подсчёта.</strong>`);
     if((dashboard.partial||[]).length)parts.push(`<strong class="retail-attention">${dashboard.partial.length} отчётов пересекают выбранные даты, но не входят в них целиком. Их суммы исключены, чтобы не делить продажи по дням наугад.</strong>`);
     $('retailDataQuality').innerHTML=parts.map(x=>`<p>${x}</p>`).join('');
-    const history=dashboard.history||[];
-    $('retailHistoryInfo').textContent=history.length?`Последние ${history.length} сохранённых снимков. Высота столбца отражает выручку всего отчётного периода, не отдельного дня.`:'Добавь первую выгрузку, чтобы построить динамику.';
+    const history=(dashboard.history||[]).filter(x=>x.periodFrom>=fromDate&&x.periodTo<=toDate);
+    $('retailHistoryInfo').textContent=history.length?`Снимков за выбранные даты: ${history.length}. Высота столбца отражает выручку всего отчётного периода, не отдельного дня.`:'За выбранные даты нет полных отчётных периодов.';
     const list=dashboard.imports||[];
-    $('retailImportsTable').innerHTML=list.length?list.map(x=>`<tr><td>${esc(x.filename)}<div class="muted">${esc(x.sheet||'')}</div></td><td>${esc(readable(x.periodFrom))}–${esc(readable(x.periodTo))}</td><td>${integer(x.rowCount)} ${x.status==='pending'?'(не завершён)':''}</td><td>${money(x.revenue)}</td><td>${esc(x.createdAt||'')}</td><td><button type="button" class="retail-delete" data-retail-delete="${esc(x.id)}">Удалить</button></td></tr>`).join(''):'<tr><td colspan="6" class="empty-cell">Отчёты ещё не загружены.</td></tr>';
+    $('retailImportsTable').innerHTML=list.length?list.map(x=>`<tr><td>${esc(x.filename)}<div class="muted">${esc(x.sheet||'')}</div></td><td>${esc(readable(x.periodFrom))}–${esc(readable(x.periodTo))}</td><td>${integer(x.rowCount)} ${x.status==='pending'?'(не завершён)':dashboard.selectedIds?.includes(x.id)?'(учтён)':dashboard.superseded?.some(a=>a.id===x.id)?'(заменён / пересекается)':'(вне расчёта)'}</td><td>${money(x.revenue)}</td><td>${esc(x.createdAt||'')}</td><td><button type="button" class="retail-delete" data-retail-delete="${esc(x.id)}">Удалить</button></td></tr>`).join(''):'<tr><td colspan="6" class="empty-cell">Отчёты ещё не загружены.</td></tr>';
     $('retailImportsTable').querySelectorAll('[data-retail-delete]').forEach(b=>b.addEventListener('click',()=>deleteFile(b.dataset.retailDelete)));
     if(chart){chart.destroy();chart=null;}
     if(window.Chart&&history.length){
@@ -245,11 +252,81 @@
     try{await req('/api/retail/reports/import/'+encodeURIComponent(id),'DELETE');await load(fromDate,toDate);setUpload('Отчёт удалён.','good');}
     catch(e){setUpload('Не удалось удалить: '+e.message,'bad');}
   }
-  async function load(from,to){
+  async function openReportPeriod(from,to){
+    if(window.CSMarketingSetRetailRange)return window.CSMarketingSetRetailRange(from,to);
+    return load(from,to);
+  }
+  const metricValue=v=>v===null||v===undefined?'—':integer(v);
+  function trafficCards(cards){
+    $('retailTrafficMetrics').innerHTML=cards.map(([name,value,note])=>`<article class="metric-card"><div class="metric-top"><div class="metric-title">${esc(name)}</div></div><div class="metric-value">${esc(metricValue(value))}</div><div class="metric-note">${esc(note)}</div></article>`).join('');
+  }
+  function clearTraffic(message){
+    if(trafficChart){trafficChart.destroy();trafficChart=null;}
+    trafficCards([['Визиты в /retail/',null,'Метрика CS-Trade'],['Посетители /retail/',null,'Уникальные посетители за период'],['Переходы на товар ВИ',null,'Достижения retail_product_click'],['Поиск похожих товаров',null,'Достижения retail_similar_click']]);
+    $('retailTrafficState').textContent=message;
+    $('retailCountersTable').innerHTML='<tr><td colspan="4" class="empty-cell">—</td></tr>';
+  }
+  function renderTraffic(data){
+    const site=data.site||{},goals=data.goals||[],product=goals.find(x=>x.key==='product')||{},similar=goals.find(x=>x.key==='similar')||{};
+    const cards=[
+      ['Визиты в /retail/',site.visits,'Визиты с просмотром розничной страницы CS-Trade'],
+      ['Посетители /retail/',site.users,'Уникальные посетители за выбранный период'],
+      ['Переходы на товар ВИ',product.reaches,'Достижения retail_product_click'],
+      ['Поиск похожих товаров',similar.reaches,'Достижения retail_similar_click'],
+      ['Визиты с переходом на товар',product.visits,'Целевые визиты для retail_product_click'],
+      ['Визиты с поиском похожих',similar.visits,'Целевые визиты для retail_similar_click']
+    ];
+    trafficCards(cards);
+    const issues=[site.error,...goals.map(x=>x.error),...(data.counters||[]).filter(x=>!x.skipped).map(x=>x.error)].filter(Boolean);
+    const sampled=[site,...goals,...(data.counters||[])].some(x=>x.sampled);
+    $('retailTrafficState').textContent=`Счётчик ${data.counterId} · ${readable(data.from)}–${readable(data.to)} · получено ${new Date(data.fetchedAt).toLocaleString('ru-RU')}. ${issues.length?'Часть данных недоступна: '+issues.join(' · '):'Данные получены.'}${sampled?' Метрика сообщила о семплировании.':''}`;
+    const counters=data.counters||[];
+    $('retailCountersTable').innerHTML=counters.length?counters.map(x=>`<tr><td>${esc(x.id)}</td><td>${metricValue(x.visits)}</td><td>${metricValue(x.users)}</td><td>${esc(x.error||'Получено')}${x.sampled?' (семплирование)':''}</td></tr>`).join(''):'<tr><td colspan="4" class="empty-cell">Дополнительные счётчики не указаны в METRIKA_RETAIL_COUNTER_IDS.</td></tr>';
+    if(trafficChart){trafficChart.destroy();trafficChart=null;}
+    const dates=[...new Set([...(site.daily||[]),...(product.daily||[]),...(similar.daily||[])].map(x=>x.date))].sort();
+    const byDate=(rows,key)=>{const map=new Map((rows||[]).map(x=>[x.date,x[key]]));return dates.map(d=>map.get(d)??null);};
+    if(window.Chart&&dates.length)trafficChart=new Chart($('retailTrafficChart'),{type:'line',data:{labels:dates.map(readable),datasets:[
+      {label:'Визиты /retail/',data:byDate(site.daily,'visits'),borderColor:'#5b5cf6',pointRadius:2,tension:.2},
+      {label:'Переходы на товар',data:byDate(product.daily,'reaches'),borderColor:'#259c79',pointRadius:2,tension:.2},
+      {label:'Поиск похожих',data:byDate(similar.daily,'reaches'),borderColor:'#e7895a',pointRadius:2,tension:.2}
+    ]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},scales:{y:{beginAtZero:true}}}});
+  }
+  async function loadTraffic(from,to){
     if(!from||!to)return;
+    const id=++trafficRequestId;
+    clearTraffic(`Загружаю Метрику за ${readable(from)}–${readable(to)}…`);
+    $('retailTrafficReloadBtn').disabled=true;
+    try{
+      const data=await req(`/api/retail/traffic?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+      if(id===trafficRequestId)renderTraffic(data);
+    }catch(e){if(id===trafficRequestId)clearTraffic('Метрика недоступна: '+e.message);}
+    finally{if(id===trafficRequestId)$('retailTrafficReloadBtn').disabled=false;}
+  }
+  async function load(from,to){
+    if(!from||!to)return false;
     fromDate=from;toDate=to;
-    try{dashboard=await req(`/api/retail/reports?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);render();}
-    catch(e){$('retailDataQuality').textContent='Не удалось получить отчёты из D1: '+e.message;}
+    const id=++requestId;
+    // Retail data must not depend on long-running general analytics requests.
+    if(!$('retail').classList.contains('active'))return false;
+    void loadTraffic(from,to);
+    $('retailLatestReport').textContent='Проверяю последний отчёт…';$('retailLatestBtn').disabled=true;
+    $('retailImportsTable').innerHTML='<tr><td colspan="6" class="empty-cell">Загрузка…</td></tr>';
+    $('retailDataQuality').textContent='Загружаю отчёты за '+readable(from)+'–'+readable(to)+'…';
+    // Clear the previous period so it cannot be mistaken for fresh data.
+    $('retailMetrics').textContent='';$('retailProductsTable').innerHTML='<tr><td colspan="6" class="empty-cell">Загрузка…</td></tr>';
+    if(chart){chart.destroy();chart=null;}
+    $('retailHistoryInfo').textContent='Загрузка…';
+    try{
+      const data=await req(`/api/retail/reports?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+      if(id!==requestId)return false;
+      dashboard=data;render();return true;
+    }catch(e){if(id===requestId){
+      $('retailDataQuality').textContent='Не удалось получить отчёты из D1: '+e.message;
+      $('retailLatestReport').textContent='Последний отчёт не удалось проверить.';
+      $('retailImportsTable').innerHTML='<tr><td colspan="6" class="empty-cell">Не удалось загрузить историю.</td></tr>';
+      $('retailProductsTable').innerHTML='<tr><td colspan="6" class="empty-cell">Не удалось загрузить товары.</td></tr>';
+      $('retailHistoryInfo').textContent='Не удалось загрузить график.';
+    }return false;}
   }
   async function showCounters(){
     const panel=$('metrikaCounterCheck'),button=$('metrikaCounterCheckBtn');
@@ -271,6 +348,8 @@
     $('retailPeriodTo')?.addEventListener('change',preview);
     $('retailImportBtn')?.addEventListener('click',importFile);
     $('retailReloadBtn')?.addEventListener('click',()=>load(fromDate,toDate));
+    $('retailTrafficReloadBtn')?.addEventListener('click',()=>loadTraffic(fromDate,toDate));
+    $('retailLatestBtn')?.addEventListener('click',()=>{const x=dashboard.latestImport;if(x)openReportPeriod(x.periodFrom,x.periodTo).catch(e=>setUpload(e.message,'bad'));});
     $('metrikaCounterCheckBtn')?.addEventListener('click',showCounters);
   }
   window.CSRetail={init,load,isImporting:()=>importing};
